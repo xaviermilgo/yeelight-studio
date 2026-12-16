@@ -638,3 +638,615 @@ impl Conn {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow::{FlowEnd, FlowStep};
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    // -- parsing --------------------------------------------------------------
+
+    fn props(values: &[&str]) -> Vec<Value> {
+        values.iter().map(|&v| Value::from(v)).collect()
+    }
+
+    #[test]
+    fn parses_replies_errors_and_notifications() {
+        match parse_message(br#"{"id":7,"result":["ok"]}"#) {
+            Some(Incoming::Reply { id: 7, outcome }) => {
+                assert_eq!(outcome.unwrap(), vec![Value::from("ok")])
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_message(br#"{"id":2, "error":{"code":-1, "message":"unsupported method"}}"#) {
+            Some(Incoming::Reply {
+                id: 2,
+                outcome: Err(Error::Bulb { code: -1, message }),
+            }) => assert_eq!(message, "unsupported method"),
+            other => panic!("{other:?}"),
+        }
+        match parse_message(br#"{"method":"props","params":{"power":"on","bright":"10"}}"#) {
+            Some(Incoming::Props(p)) => assert_eq!(p["bright"], "10"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse_message(br#"{"id":3}"#),
+            Some(Incoming::Reply {
+                outcome: Err(Error::Protocol(_)),
+                ..
+            })
+        ));
+        for junk in [
+            &b""[..],
+            b"not json",
+            b"[1,2]",
+            br#"{"method":"other","params":{}}"#,
+            br#"{"method":"props","params":[1]}"#,
+        ] {
+            assert!(parse_message(junk).is_none(), "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn maps_a_normal_reading() {
+        let s = state_from_props(&props(&[
+            "on", "34", "2700", "16711808", "100", "35", "2", "0", "Desk",
+        ]))
+        .unwrap();
+        assert_eq!(
+            s,
+            LightState {
+                power: Power::On,
+                brightness: 34,
+                ct: 2700,
+                rgb: Rgb::new(255, 0, 128),
+                color_mode: ColorMode::Temperature,
+                flowing: false,
+                name: Some("Desk".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn rgb_and_hsv_modes_give_displayable_rgb() {
+        let rgb = state_from_props(&props(&[
+            "off", "100", "4000", "255", "0", "0", "1", "1", "",
+        ]))
+        .unwrap();
+        assert_eq!(rgb.power, Power::Off);
+        assert_eq!(rgb.color_mode, ColorMode::Rgb);
+        assert_eq!(rgb.rgb, Rgb::new(0, 0, 255));
+        assert!(rgb.flowing);
+        assert_eq!(rgb.name, None);
+
+        let hsv = state_from_props(&props(&[
+            "on", "50", "4000", "16711680", "120", "100", "3", "0", "",
+        ]))
+        .unwrap();
+        assert_eq!(hsv.color_mode, ColorMode::Hsv);
+        assert_eq!(hsv.rgb, Rgb::from_hsv(120, 100));
+    }
+
+    #[test]
+    fn empty_strings_fall_back_to_defaults() {
+        // A mono bulb: no colour properties at all.
+        let s = state_from_props(&props(&["on", "", "", "", "", "", "", "", ""])).unwrap();
+        let d = LightState::unknown();
+        assert_eq!(s.power, Power::On);
+        assert_eq!(s.brightness, d.brightness);
+        assert_eq!(s.ct, d.ct);
+        assert_eq!(s.rgb, d.rgb);
+        assert_eq!(s.color_mode, ColorMode::Temperature);
+        assert!(!s.flowing);
+        assert_eq!(s.name, None);
+
+        // HSV mode with hue/sat missing still yields a colour.
+        let s = state_from_props(&props(&["on", "", "", "", "", "", "3", "", ""])).unwrap();
+        assert_eq!(s.rgb, Rgb::WHITE);
+    }
+
+    #[test]
+    fn out_of_range_and_odd_values_are_clamped() {
+        let s = state_from_props(&props(&[
+            " ON ", "0", "1000", "-5", "400", "250", "9", "x", "  ",
+        ]))
+        .unwrap();
+        assert_eq!(s.power, Power::On);
+        assert_eq!(s.brightness, 1);
+        assert_eq!(s.ct, crate::types::CT_MIN);
+        assert_eq!(s.rgb, Rgb::BLACK);
+        assert_eq!(s.color_mode, ColorMode::Temperature);
+        assert!(!s.flowing);
+        assert_eq!(s.name, None);
+
+        let s = state_from_props(&props(&[
+            "off", "250", "99999", "99999999", "400", "250", "3", "1", "n",
+        ]))
+        .unwrap();
+        assert_eq!(s.brightness, 100);
+        assert_eq!(s.ct, 6500);
+        assert_eq!(s.rgb, Rgb::from_hsv(359, 100));
+
+        // Numbers instead of strings, and a fractional value.
+        let values = vec![
+            json!("on"),
+            json!(42),
+            json!("3500.4"),
+            json!(65280),
+            json!(0),
+            json!(0),
+            json!(1),
+            json!(0),
+            json!(null),
+        ];
+        let s = state_from_props(&values).unwrap();
+        assert_eq!((s.brightness, s.ct), (42, 3500));
+        assert_eq!(s.rgb, Rgb::new(0, 255, 0));
+    }
+
+    #[test]
+    fn unusable_readings_are_errors() {
+        assert!(matches!(
+            state_from_props(&props(&["", "1", "", "", "", "", "", "", ""])),
+            Err(Error::Protocol(_))
+        ));
+        assert!(matches!(
+            state_from_props(&props(&["on", "1"])),
+            Err(Error::Protocol(_))
+        ));
+    }
+
+    // -- fake bulb ------------------------------------------------------------
+
+    enum Reply {
+        /// Write these lines (each gets `\r\n`) in a single write.
+        Lines(Vec<String>),
+        /// Write these raw pieces with a short pause between them.
+        Chunks(Vec<String>),
+        /// Close the connection without answering.
+        Hangup,
+    }
+
+    type Log = Arc<Mutex<Vec<(usize, Value)>>>;
+
+    /// A scripted bulb on 127.0.0.1. Every connection (including the
+    /// reachability probes `state()` makes) gets an index; each request is
+    /// logged with its connection index and answered by the script.
+    struct FakeBulb {
+        addr: SocketAddrV4,
+        log: Log,
+    }
+
+    impl FakeBulb {
+        fn start(script: impl FnMut(&Value) -> Reply + Send + 'static) -> FakeBulb {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let log: Log = Arc::default();
+            let script = Arc::new(Mutex::new(script));
+            let accept_log = Arc::clone(&log);
+            thread::spawn(move || {
+                for (index, stream) in listener.incoming().enumerate() {
+                    let Ok(stream) = stream else { return };
+                    let (log, script) = (Arc::clone(&accept_log), Arc::clone(&script));
+                    thread::spawn(move || {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut writer = stream;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            assert!(line.ends_with("\r\n"), "request not CRLF-terminated");
+                            let request: Value = serde_json::from_str(line.trim()).unwrap();
+                            log.lock().unwrap().push((index, request.clone()));
+                            let reply = (script.lock().unwrap())(&request);
+                            match reply {
+                                Reply::Lines(lines) => {
+                                    let mut out = String::new();
+                                    for l in lines {
+                                        out.push_str(&l);
+                                        out.push_str("\r\n");
+                                    }
+                                    let _ = writer.write_all(out.as_bytes());
+                                }
+                                Reply::Chunks(chunks) => {
+                                    for c in chunks {
+                                        let _ = writer.write_all(c.as_bytes());
+                                        thread::sleep(Duration::from_millis(30));
+                                    }
+                                }
+                                Reply::Hangup => return,
+                            }
+                        }
+                    });
+                }
+            });
+            FakeBulb {
+                addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+                log,
+            }
+        }
+
+        /// A well-behaved bulb in `power`, answering `ok` to every write.
+        fn simple(power: &'static str) -> FakeBulb {
+            Self::start(move |req| match method(req) {
+                "get_prop" => Reply::Lines(vec![get_prop_reply(req, power)]),
+                _ => Reply::Lines(vec![ok(req)]),
+            })
+        }
+
+        fn connect(&self) -> LanBulb {
+            LanBulb::open(self.addr, BulbInfo::unnamed(Ipv4Addr::LOCALHOST)).unwrap()
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, r)| r.clone())
+                .collect()
+        }
+
+        fn methods(&self) -> Vec<String> {
+            self.requests()
+                .iter()
+                .map(|r| method(r).to_owned())
+                .collect()
+        }
+
+        fn connections_used(&self) -> Vec<usize> {
+            let mut used: Vec<usize> = self.log.lock().unwrap().iter().map(|(c, _)| *c).collect();
+            used.dedup();
+            used
+        }
+    }
+
+    fn method(req: &Value) -> &str {
+        req["method"].as_str().unwrap()
+    }
+
+    fn ok(req: &Value) -> String {
+        json!({"id": req["id"], "result": ["ok"]}).to_string()
+    }
+
+    fn get_prop_reply(req: &Value, power: &str) -> String {
+        json!({
+            "id": req["id"],
+            "result": [power, "80", "3000", "16711680", "0", "0", "2", "0", "Lamp"]
+        })
+        .to_string()
+    }
+
+    fn notification(props: Value) -> String {
+        json!({"method": "props", "params": props}).to_string()
+    }
+
+    // -- client against the fake ------------------------------------------------
+
+    #[test]
+    fn state_sends_one_get_prop_and_skips_interleaved_lines() {
+        let fake = FakeBulb::start(|req| {
+            Reply::Lines(vec![
+                notification(json!({"power": "on", "bright": "80"})),
+                // A late reply to some earlier, abandoned request.
+                json!({"id": 9999, "result": ["ok"]}).to_string(),
+                String::new(),
+                "garbage".into(),
+                get_prop_reply(req, "on"),
+            ])
+        });
+        let mut bulb = fake.connect();
+        let state = bulb.state().unwrap();
+        assert_eq!(state.power, Power::On);
+        assert_eq!(state.brightness, 80);
+        assert_eq!(state.ct, 3000);
+        assert_eq!(bulb.info().name, "Lamp");
+
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]["params"],
+            json!([
+                "power",
+                "bright",
+                "ct",
+                "rgb",
+                "hue",
+                "sat",
+                "color_mode",
+                "flowing",
+                "name"
+            ])
+        );
+    }
+
+    #[test]
+    fn reply_split_across_reads_is_reassembled() {
+        let fake = FakeBulb::start(|req| {
+            let full = format!(
+                "{}\r\n{}\r\n",
+                notification(json!({"bright": "5"})),
+                get_prop_reply(req, "off")
+            );
+            let (a, b) = full.split_at(full.len() / 2 + 3);
+            Reply::Chunks(vec![a.to_owned(), b.to_owned()])
+        });
+        let mut bulb = fake.connect();
+        assert_eq!(bulb.state().unwrap().power, Power::Off);
+    }
+
+    #[test]
+    fn dropped_connection_reconnects_and_retries_once() {
+        let mut first = true;
+        let fake = FakeBulb::start(move |req| {
+            if std::mem::take(&mut first) {
+                Reply::Hangup
+            } else {
+                Reply::Lines(vec![ok(req)])
+            }
+        });
+        let mut bulb = fake.connect();
+        bulb.set_power(false).unwrap();
+        assert_eq!(fake.methods(), ["set_power", "set_power"]);
+        assert_eq!(
+            fake.connections_used().len(),
+            2,
+            "retry used a new connection"
+        );
+    }
+
+    #[test]
+    fn second_failure_is_reported() {
+        let fake = FakeBulb::start(|_| Reply::Hangup);
+        let mut bulb = fake.connect();
+        assert!(matches!(bulb.set_power(true), Err(Error::Io(_))));
+        assert_eq!(fake.methods(), ["set_power", "set_power"]);
+    }
+
+    #[test]
+    fn bulb_error_is_mapped_and_not_retried() {
+        let fake = FakeBulb::start(|req| {
+            Reply::Lines(vec![json!({
+                "id": req["id"],
+                "error": {"code": -1, "message": "unsupported method"}
+            })
+            .to_string()])
+        });
+        let mut bulb = fake.connect();
+        match bulb.set_power(true) {
+            Err(Error::Bulb { code, message }) => {
+                assert_eq!(code, -1);
+                assert_eq!(message, "unsupported method");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fake.methods(), ["set_power"]);
+    }
+
+    #[test]
+    fn setters_turn_an_off_bulb_on_first() {
+        let fake = FakeBulb::simple("off");
+        let mut bulb = fake.connect();
+        bulb.state().unwrap();
+        bulb.set_brightness(40).unwrap();
+        // Now known to be on: no second set_power.
+        bulb.set_ct(3500).unwrap();
+        assert_eq!(
+            fake.methods(),
+            ["get_prop", "set_power", "set_bright", "set_ct_abx"]
+        );
+        assert_eq!(fake.requests()[1]["params"], json!(["on", "smooth", 600]));
+    }
+
+    #[test]
+    fn setters_on_a_known_on_bulb_send_one_command() {
+        let fake = FakeBulb::simple("on");
+        let mut bulb = fake.connect();
+        bulb.state().unwrap();
+        bulb.set_rgb(Rgb::new(255, 0, 128)).unwrap();
+        bulb.set_hsv(400, 250).unwrap();
+        bulb.set_brightness(0).unwrap();
+        bulb.set_ct(9000).unwrap();
+        let params: Vec<Value> = fake
+            .requests()
+            .iter()
+            .map(|r| r["params"].clone())
+            .collect();
+        assert_eq!(
+            params,
+            [
+                json!([
+                    "power",
+                    "bright",
+                    "ct",
+                    "rgb",
+                    "hue",
+                    "sat",
+                    "color_mode",
+                    "flowing",
+                    "name"
+                ]),
+                json!([16711808, "smooth", 600]),
+                json!([359, 100, "smooth", 600]),
+                json!([1, "smooth", 600]),
+                json!([6500, "smooth", 600]),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_power_after_connect_turns_on_first() {
+        let fake = FakeBulb::simple("on");
+        let mut bulb = fake.connect();
+        bulb.set_brightness(50).unwrap();
+        assert_eq!(fake.methods(), ["set_power", "set_bright"]);
+    }
+
+    #[test]
+    fn power_off_notification_is_folded_into_the_next_write() {
+        // The bulb is switched off by someone else right after our read.
+        let fake = FakeBulb::start(|req| match method(req) {
+            "get_prop" => Reply::Lines(vec![
+                get_prop_reply(req, "on"),
+                notification(json!({"power": "off"})),
+            ]),
+            _ => Reply::Lines(vec![ok(req)]),
+        });
+        let mut bulb = fake.connect();
+        assert!(bulb.state().unwrap().is_on());
+        thread::sleep(Duration::from_millis(50));
+        bulb.set_rgb(Rgb::new(1, 2, 3)).unwrap();
+        assert_eq!(fake.methods(), ["get_prop", "set_power", "set_rgb"]);
+    }
+
+    #[test]
+    fn stale_on_belief_falls_back_to_power_on_and_retry() {
+        let mut rejected = false;
+        let fake = FakeBulb::start(move |req| match method(req) {
+            "get_prop" => Reply::Lines(vec![get_prop_reply(req, "on")]),
+            "set_bright" if !rejected => {
+                rejected = true;
+                Reply::Lines(vec![json!({
+                    "id": req["id"],
+                    "error": {"code": -1, "message": "general error"}
+                })
+                .to_string()])
+            }
+            _ => Reply::Lines(vec![ok(req)]),
+        });
+        let mut bulb = fake.connect();
+        bulb.state().unwrap();
+        bulb.set_brightness(20).unwrap();
+        assert_eq!(
+            fake.methods(),
+            ["get_prop", "set_bright", "set_power", "set_bright"]
+        );
+    }
+
+    #[test]
+    fn quota_error_is_not_retried() {
+        let fake = FakeBulb::start(|req| match method(req) {
+            "get_prop" => Reply::Lines(vec![get_prop_reply(req, "on")]),
+            _ => Reply::Lines(vec![json!({
+                "id": req["id"],
+                "error": {"code": -1, "message": "client quota exceeded"}
+            })
+            .to_string()]),
+        });
+        let mut bulb = fake.connect();
+        bulb.state().unwrap();
+        assert!(matches!(bulb.set_brightness(20), Err(Error::Bulb { .. })));
+        assert_eq!(fake.methods(), ["get_prop", "set_bright"]);
+    }
+
+    #[test]
+    fn transition_settings_reach_the_wire() {
+        let fake = FakeBulb::simple("on");
+        let mut bulb = fake.connect();
+        bulb.set_transition_ms(0);
+        bulb.set_power(true).unwrap();
+        bulb.set_transition_ms(5);
+        assert_eq!(bulb.transition_ms(), MIN_TRANSITION_MS);
+        bulb.set_power(false).unwrap();
+        let params: Vec<Value> = fake
+            .requests()
+            .iter()
+            .map(|r| r["params"].clone())
+            .collect();
+        assert_eq!(
+            params,
+            [json!(["on", "sudden", 30]), json!(["off", "smooth", 30])]
+        );
+    }
+
+    #[test]
+    fn flows_start_and_stop() {
+        let fake = FakeBulb::start(|req| match method(req) {
+            "get_prop" => Reply::Lines(vec![get_prop_reply(req, "on")]),
+            // A bulb that refuses stop_cf when nothing is flowing.
+            "stop_cf" => Reply::Lines(vec![json!({
+                "id": req["id"],
+                "error": {"code": -1, "message": "no flow"}
+            })
+            .to_string()]),
+            _ => Reply::Lines(vec![ok(req)]),
+        });
+        let mut bulb = fake.connect();
+        bulb.state().unwrap();
+        let flow = Flow {
+            repeat: 2,
+            end: FlowEnd::Stay,
+            steps: vec![
+                FlowStep::Rgb {
+                    rgb: Rgb::new(255, 0, 64),
+                    brightness: 100,
+                    duration_ms: 600,
+                },
+                FlowStep::Sleep { duration_ms: 500 },
+            ],
+        };
+        bulb.start_flow(&flow).unwrap();
+        // A setter while our own flow runs stops it first.
+        bulb.set_ct(4000).unwrap();
+        bulb.stop_flow().unwrap();
+        assert!(matches!(
+            bulb.start_flow(&Flow::default()),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(
+            fake.methods(),
+            ["get_prop", "start_cf", "stop_cf", "set_ct_abx", "stop_cf"]
+        );
+        assert_eq!(
+            fake.requests()[1]["params"],
+            json!([4, 1, "600,1,16711744,100,500,7,0,0"])
+        );
+    }
+
+    #[test]
+    fn unreachable_bulb_fails_fast() {
+        let port = {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        assert!(matches!(
+            LanBulb::open(addr, BulbInfo::unnamed(Ipv4Addr::LOCALHOST)),
+            Err(Error::Unreachable(_))
+        ));
+
+        let mut bulb = LanBulb {
+            info: BulbInfo::unnamed(Ipv4Addr::LOCALHOST),
+            transition_ms: DEFAULT_TRANSITION_MS,
+            addr,
+            conn: None,
+            next_id: 1,
+            known: Known::NOTHING,
+        };
+        let start = Instant::now();
+        assert!(matches!(bulb.state(), Err(Error::Unreachable(_))));
+        assert!(matches!(bulb.set_power(true), Err(Error::Unreachable(_))));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dead_idle_connection_is_replaced() {
+        // The connection dies while idle (reads hit EOF, as when the bulb
+        // hangs up); the next state() notices during its drain and
+        // transparently opens a new one.
+        let fake = FakeBulb::simple("on");
+        let mut bulb = fake.connect();
+        bulb.conn
+            .as_ref()
+            .unwrap()
+            .stream
+            .shutdown(std::net::Shutdown::Read)
+            .unwrap();
+        assert!(bulb.state().unwrap().is_on());
+    }
+}
