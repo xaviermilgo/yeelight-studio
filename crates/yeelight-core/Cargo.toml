@@ -1,0 +1,23 @@
+[package]
+name = "yeelight-core"
+description = "Yeelight LAN protocol, discovery, provisioning and lighting domain logic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+md-5.workspace = true
+aes.workspace = true
+cbc.workspace = true
+dirs.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

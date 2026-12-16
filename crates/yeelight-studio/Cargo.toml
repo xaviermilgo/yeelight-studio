@@ -1,0 +1,26 @@
+[package]
+name = "yeelight-studio"
+description = "Desktop lighting studio and tray for Yeelight bulbs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "yeelight-studio"
+path = "src/main.rs"
+
+[dependencies]
+yeelight-core.workspace = true
+eframe.workspace = true
+egui_extras.workspace = true
+ksni.workspace = true
+image.workspace = true
+log.workspace = true
+env_logger.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

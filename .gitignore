@@ -1,0 +1,10 @@
+# Rust
+/target/
+
+# Local leftovers from the legacy Python app (kept on disk, never committed)
+.venv/
+__pycache__/
+*.pyc
+nohup.out
+setup.log
+.cache/

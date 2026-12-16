@@ -1,0 +1,4 @@
+# Resolve dependencies against the workspace `rust-version` (1.91), so
+# `cargo update` never pulls a release that needs a newer compiler.
+[resolver]
+incompatible-rust-versions = "fallback"
