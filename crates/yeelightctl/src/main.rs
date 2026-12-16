@@ -1,59 +1,68 @@
 //! `yeelightctl`: quick terminal control for the bulb.
 //!
-//! Owner: `feat/cli`. The subcommands mirror the legacy `yeelightctl.py`;
-//! the owner may reshape them freely.
+//! `main` only parses arguments, connects and hands over to
+//! [`commands`], which is written against [`LightBackend`] and tested with
+//! [`yeelight_core::MockBulb`].
 
-use clap::{Parser, Subcommand};
+mod cli;
+mod commands;
+mod error;
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "yeelightctl",
-    version,
-    about = "Control a Yeelight bulb on your LAN"
-)]
-struct Cli {
-    /// Bulb address; skips discovery.
-    #[arg(long, global = true)]
-    ip: Option<std::net::Ipv4Addr>,
+use std::io::{self, Write};
+use std::net::Ipv4Addr;
+use std::process::ExitCode;
+use std::time::Duration;
 
-    #[command(subcommand)]
-    command: Command,
+use clap::Parser;
+use yeelight_core::{chrono, LanBulb, LightBackend, Preferences};
+
+use crate::cli::{Cli, Command};
+use crate::commands::Context;
+use crate::error::CliError;
+
+/// How long `discover` waits for SSDP replies (the legacy CLI used 3 s).
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let result = dispatch(&cli, &mut out).and_then(|()| out.flush().map_err(CliError::from));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.is_broken_pipe() => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
-#[derive(Debug, Subcommand)]
-#[allow(dead_code)] // stub: fields are read once `run` is implemented
-enum Command {
-    /// Print power, brightness, temperature, mode, colour and name.
-    Status,
-    /// Turn the light on.
-    On,
-    /// Turn the light off.
-    Off,
-    /// Toggle power.
-    Toggle,
-    /// Set brightness (1-100 %).
-    Bright { percent: u8 },
-    /// Set white colour temperature (1700-6500 K).
-    Ct { kelvin: u16 },
-    /// Set an RGB colour, e.g. `#FF9966`.
-    Rgb { color: yeelight_core::Rgb },
-    /// Apply a built-in mood (Relax, Reading, Focus, Energize, Movie, Night).
-    Mood { name: String },
-    /// Apply the circadian (time-of-day) target.
-    Auto,
-    /// Start the looping party colour flow.
-    Party,
-    /// Stop a running flow.
-    Stop,
-    /// Find the bulb and print its address, name and model.
-    Discover,
+fn dispatch(cli: &Cli, out: &mut dyn Write) -> Result<(), CliError> {
+    match &cli.command {
+        Command::Discover => {
+            let found = yeelight_core::discover(DISCOVER_TIMEOUT)
+                .map_err(|source| CliError::Connect { ip: None, source })?;
+            commands::print_discovered(found, out, cli.json)
+        }
+        Command::Scenes => commands::list_scenes(&Preferences::load().scenes, out, cli.json),
+        Command::Bulb(command) => {
+            let mut bulb = connect(cli.ip)?;
+            let ctx = Context {
+                json: cli.json,
+                prefs: Preferences::load(),
+                now: chrono::Local::now().time(),
+            };
+            commands::run(command, &mut bulb as &mut dyn LightBackend, out, &ctx)
+        }
+    }
 }
 
-fn main() -> anyhow::Result<()> {
-    run(Cli::parse())
-}
-
-#[allow(unused_variables)] // stub: remove with the implementation
-fn run(cli: Cli) -> anyhow::Result<()> {
-    todo!("feat/cli")
+/// Connect to `ip`, or find the bulb first when no address was given.
+fn connect(ip: Option<Ipv4Addr>) -> Result<LanBulb, CliError> {
+    match ip {
+        Some(ip) => LanBulb::connect(ip),
+        None => LanBulb::discover_and_connect(),
+    }
+    .map_err(|source| CliError::Connect { ip, source })
 }
