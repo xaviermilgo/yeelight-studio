@@ -87,6 +87,21 @@ impl fmt::Display for CliError {
 
 fn bulb_error(f: &mut fmt::Formatter<'_>, err: &Error) -> fmt::Result {
     match err {
+        // A socket read timeout surfaces as `WouldBlock` ("Resource
+        // temporarily unavailable") on Linux and `TimedOut` elsewhere.
+        Error::Io(io)
+            if matches!(
+                io.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            write!(
+                f,
+                "The bulb accepted the connection but did not reply in time; it allows \
+                 only a few connections at once, so close other apps controlling it, \
+                 wait a few seconds and try again."
+            )
+        }
         Error::Io(_) => write!(
             f,
             "Lost contact with the bulb ({}); {REACH_HINT}, then try again.",
@@ -192,9 +207,20 @@ mod tests {
 
     #[test]
     fn io_failures_mid_command() {
-        let message = CliError::Bulb(timed_out()).to_string();
+        let reset = Error::Io(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "connection reset by peer",
+        ));
+        let message = CliError::Bulb(reset).to_string();
         assert_plain(&message);
-        assert!(message.starts_with("Lost contact with the bulb (connection timed out)"));
+        assert!(message.starts_with("Lost contact with the bulb (connection reset by peer)"));
+
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let message = CliError::Bulb(Error::Io(io::Error::from(kind))).to_string();
+            assert_plain(&message);
+            assert!(message.contains("did not reply in time"), "{message}");
+            assert!(!message.contains("os error"), "{message}");
+        }
     }
 
     #[test]
