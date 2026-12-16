@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Yeelight Studio application icon: a glowing lamp globe on a small base.
+     Original artwork for this project; deliberately simple so it reads at 16 px. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Yeelight Studio</title>
+  <defs>
+    <radialGradient id="glow" cx="0.4" cy="0.36" r="0.7">
+      <stop offset="0" stop-color="#FFF4D6"/>
+      <stop offset="0.45" stop-color="#FFC861"/>
+      <stop offset="1" stop-color="#F28C1B"/>
+    </radialGradient>
+  </defs>
+  <!-- globe with a short neck -->
+  <path d="M32 4C20.4 4 11 13.4 11 25c0 7.3 3.7 13.7 9.4 17.5V47h23.2v-4.5C49.3 38.7 53 32.3 53 25 53 13.4 43.6 4 32 4z"
+        fill="url(#glow)" stroke="#2A2A30" stroke-width="3" stroke-linejoin="round"/>
+  <!-- base -->
+  <rect x="21" y="49.5" width="22" height="5" rx="2.5" fill="#2A2A30"/>
+  <rect x="24.5" y="56.5" width="15" height="4.5" rx="2.25" fill="#2A2A30"/>
+</svg>

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Yeelight Studio
+GenericName=Lamp controller
+Comment=Control a Yeelight colour bulb on your network
+Keywords=light;lamp;bulb;yeelight;brightness;colour;color;
+TryExec=@TRY_EXEC@
+Exec=@EXEC@
+Icon=yeelight-studio
+Terminal=false
+Categories=Utility;
+StartupNotify=true
+StartupWMClass=yeelight-studio
