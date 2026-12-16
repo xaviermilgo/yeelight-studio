@@ -10,6 +10,7 @@ Everything stays on your own network. You do not need a cloud account or the pho
 - Linux.
 - A Rust toolchain, version 1.91 or newer, to build it.
 - On GNOME, the AppIndicator extension, if you want the tray icon.
+- NetworkManager (`nmcli`), only to set up a new bulb.
 
 ## Install
 
@@ -26,6 +27,21 @@ To also start the app when you log in:
 ```sh
 ./install.sh --autostart
 ```
+
+## Set up the bulb
+
+If your bulb already has "LAN control" switched on, open the app and it finds the light.
+
+If the bulb is new or was reset, the app walks you through three steps:
+
+1. Put the bulb in pairing mode: switch it off and on five times, ending on, until it pulses.
+2. Let the app find it.
+3. Press "Connect light to Wi-Fi".
+
+The app puts the bulb on the Wi-Fi your computer is using, and switches on LAN control for you.
+This step needs NetworkManager (`nmcli`).
+
+The bulb only works on 2.4 GHz Wi-Fi. If your computer is on a 5 GHz network, connect it to a 2.4 GHz one first.
 
 ## Use the app
 
@@ -68,6 +84,12 @@ Run `yeelightctl --help` to see every command.
 ```sh
 ./install.sh --uninstall
 ```
+
+## Good to know
+
+- Settings live in `~/.config/yeelight/`: the bulb's address, the Wi-Fi it joined, your room name and your saved scenes.
+- The code is in three crates: `crates/yeelight-core` (protocol, discovery, setup, scenes), `crates/yeelightctl` (command line) and `crates/yeelight-studio` (app and tray). Run the tests with `cargo test --workspace`.
+- This is an unofficial project. It is not affiliated with Yeelight or Xiaomi.
 
 ## License
 
