@@ -1,0 +1,367 @@
+//! The setup sequence's model and its voice: where setup has got to, what
+//! each of the three steps shows, and how errors are put into words.
+//!
+//! Errors always say what happened and what to do next; the raw error goes
+//! only to the details log.
+
+use std::net::Ipv4Addr;
+
+use yeelight_core::{Error, WifiCreds};
+
+/// A problem in the interface's voice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// What happened.
+    pub what: String,
+    /// The one thing to do about it.
+    pub next: String,
+}
+
+impl Notice {
+    pub fn new(what: &str, next: &str) -> Self {
+        Self {
+            what: what.to_owned(),
+            next: next.to_owned(),
+        }
+    }
+}
+
+/// What the worker was doing when an error happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum During {
+    Searching,
+    Provisioning,
+    Connecting,
+    Controlling,
+}
+
+/// Put an error into words for the interface.
+pub fn explain(error: &Error, during: During) -> Notice {
+    use During::*;
+    match (during, error) {
+        (Searching, Error::NotFound) => Notice::new(
+            "No light answered on this network.",
+            "Switch the light on at the wall, then search again.",
+        ),
+        (Searching | Provisioning, Error::Command { program, .. }) if program == "nmcli" => {
+            Notice::new(
+                "This computer's Wi-Fi settings aren't available.",
+                "Yeelight Studio sets up new lights through NetworkManager. Make sure it's running, then try again.",
+            )
+        }
+        (Searching, _) => Notice::new(
+            "The search stopped before it found the light.",
+            "Check this computer is on your network, then search again.",
+        ),
+        (Provisioning, Error::Provision(message)) => Notice::new(
+            &sentence(message),
+            "Check the network name and password, then press Connect light to Wi-Fi again.",
+        ),
+        (Provisioning, Error::Miio(_) | Error::Io(_)) => Notice::new(
+            "The light didn't take the Wi-Fi details.",
+            "Move this computer closer to the light, then press Connect light to Wi-Fi again.",
+        ),
+        (Provisioning, _) => Notice::new(
+            "Setting up the light's Wi-Fi stopped part way.",
+            "Your computer is back on your Wi-Fi. Press Connect light to Wi-Fi to try again.",
+        ),
+        (Connecting, Error::NotFound) => Notice::new(
+            "The light hasn't appeared on your Wi-Fi yet.",
+            "A new light can take a minute or two. Wait until it stops blinking, then try connecting again.",
+        ),
+        (Connecting, Error::Unreachable(_) | Error::Io(_)) => Notice::new(
+            "The light is on your network but isn't answering.",
+            "Turn it off and on at the wall, wait ten seconds, then try connecting again.",
+        ),
+        (Connecting, _) => Notice::new(
+            "The light answered in a way Yeelight Studio didn't understand.",
+            "Turn it off and on at the wall, then try connecting again.",
+        ),
+        (Controlling, Error::Bulb { .. }) => Notice::new(
+            "The light turned that change down.",
+            "Try a different value, or turn the light off and on again.",
+        ),
+        (Controlling, Error::Unreachable(_) | Error::Io(_)) => Notice::new(
+            "Lost touch with the light.",
+            "Looking for it again.",
+        ),
+        (Controlling, _) => Notice::new(
+            "That change didn't reach the light.",
+            "Try it again in a moment.",
+        ),
+    }
+}
+
+/// Capitalise the first letter and end with a full stop.
+fn sentence(text: &str) -> String {
+    let text = text.trim().trim_end_matches('.');
+    let mut chars = text.chars();
+    let mut out = match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>(),
+        None => return String::new(),
+    };
+    out.push_str(chars.as_str());
+    out.push('.');
+    out
+}
+
+/// Where setup has got to, as reported by the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stage {
+    /// Step 1 in progress.
+    Searching,
+    /// Step 1 found nothing.
+    NotFound { last_seen: Option<Ipv4Addr> },
+    /// Step 1 could not run.
+    SearchFailed(Notice),
+    /// Step 1 found the light's pairing network; step 2 is next.
+    NeedsWifi {
+        pairing_network: String,
+        creds: Option<WifiCreds>,
+    },
+    /// Step 2 in progress.
+    Provisioning,
+    /// Step 2 failed.
+    ProvisionFailed(Notice),
+    /// Step 3 in progress.
+    Connecting,
+    /// Step 3 failed.
+    ConnectFailed(Notice),
+}
+
+/// How a step stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Waiting,
+    Working,
+    Done,
+    /// Needs the user (a choice or an action), not a failure.
+    YourTurn,
+    Failed,
+}
+
+/// One numbered step as shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub title: &'static str,
+    pub status: Status,
+    /// What is happening, or what happened.
+    pub line: String,
+    /// The one thing to do next, if anything.
+    pub next: Option<String>,
+}
+
+/// What the three steps show for `stage`. `pairing_network` is the light's
+/// own network if one was seen earlier (it survives into later stages), and
+/// `provisioned` whether step 2 was done in this session.
+pub fn steps(stage: &Stage, pairing_network: Option<&str>, provisioned: bool) -> [Step; 3] {
+    let found = |line: String| Step {
+        title: "Find the light",
+        status: Status::Done,
+        line,
+        next: None,
+    };
+    let found_line = match pairing_network {
+        Some(net) => format!("Found the light's own network, {net}."),
+        None => "Found the light on your network.".to_owned(),
+    };
+    let step = |title, status, line: &str, next: Option<&str>| Step {
+        title,
+        status,
+        line: line.to_owned(),
+        next: next.map(str::to_owned),
+    };
+    let wifi_waiting = step(
+        "Put it on your Wi-Fi",
+        Status::Waiting,
+        "Comes after the light is found.",
+        None,
+    );
+    let connect_waiting = step(
+        "Connect",
+        Status::Waiting,
+        "Comes after the light is on your Wi-Fi.",
+        None,
+    );
+    let wifi_done = step(
+        "Put it on your Wi-Fi",
+        Status::Done,
+        if provisioned {
+            "The light has your Wi-Fi details."
+        } else {
+            "Already on your Wi-Fi."
+        },
+        None,
+    );
+    match stage {
+        Stage::Searching => [
+            step(
+                "Find the light",
+                Status::Working,
+                "Looking on your network, and for the light's own network.",
+                None,
+            ),
+            wifi_waiting,
+            connect_waiting,
+        ],
+        Stage::NotFound { last_seen } => {
+            let line = match last_seen {
+                Some(ip) => format!("Your light was last at {ip}, but it isn't answering."),
+                None => "No light answered, and no light's own network is in range.".to_owned(),
+            };
+            [
+                Step {
+                    title: "Find the light",
+                    status: Status::YourTurn,
+                    line,
+                    next: Some(
+                        "Switch it on at the wall. A new or reset light opens its own network within a minute. Then search again."
+                            .to_owned(),
+                    ),
+                },
+                wifi_waiting,
+                connect_waiting,
+            ]
+        }
+        Stage::SearchFailed(n) => [
+            Step {
+                title: "Find the light",
+                status: Status::Failed,
+                line: n.what.clone(),
+                next: Some(n.next.clone()),
+            },
+            wifi_waiting,
+            connect_waiting,
+        ],
+        Stage::NeedsWifi { creds, .. } => [
+            found(found_line),
+            step(
+                "Put it on your Wi-Fi",
+                Status::YourTurn,
+                match creds {
+                    Some(WifiCreds {
+                        password: Some(_), ..
+                    }) => "These are the details this computer uses.",
+                    Some(_) => "Type the password for your network.",
+                    None => "Type your network's name and password.",
+                },
+                Some(
+                    "Your computer leaves your Wi-Fi for about a minute while it talks to the light.",
+                ),
+            ),
+            connect_waiting,
+        ],
+        Stage::Provisioning => [
+            found(found_line),
+            step(
+                "Put it on your Wi-Fi",
+                Status::Working,
+                "Handing your Wi-Fi details to the light. Your computer is briefly on the light's network.",
+                None,
+            ),
+            connect_waiting,
+        ],
+        Stage::ProvisionFailed(n) => [
+            found(found_line),
+            Step {
+                title: "Put it on your Wi-Fi",
+                status: Status::Failed,
+                line: n.what.clone(),
+                next: Some(n.next.clone()),
+            },
+            connect_waiting,
+        ],
+        Stage::Connecting => [
+            found(found_line),
+            wifi_done,
+            step(
+                "Connect",
+                Status::Working,
+                "Waiting for the light to answer. This can take a minute.",
+                None,
+            ),
+        ],
+        Stage::ConnectFailed(n) => [
+            found(found_line),
+            wifi_done,
+            Step {
+                title: "Connect",
+                status: Status::Failed,
+                line: n.what.clone(),
+                next: Some(n.next.clone()),
+            },
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_are_explained_without_jargon() {
+        let cases = [
+            (Error::NotFound, During::Searching),
+            (Error::Unreachable(Ipv4Addr::new(192, 0, 2, 1)), During::Connecting),
+            (Error::Miio("handshake timed out".into()), During::Provisioning),
+            (
+                Error::Command {
+                    program: "nmcli".into(),
+                    message: "not found".into(),
+                },
+                During::Searching,
+            ),
+            (Error::Protocol("bad json".into()), During::Connecting),
+            (
+                Error::Bulb {
+                    code: -1,
+                    message: "invalid params".into(),
+                },
+                During::Controlling,
+            ),
+            (Error::Provision("no pairing network in range".into()), During::Provisioning),
+        ];
+        for (e, during) in cases {
+            let n = explain(&e, during);
+            for text in [&n.what, &n.next] {
+                assert!(text.ends_with('.'), "{text}");
+                assert!(text.chars().next().unwrap().is_uppercase(), "{text}");
+                for jargon in ["error", "Error", "MiIO", "nmcli", "json", "timed out", "sorry", "Sorry"] {
+                    assert!(!text.contains(jargon), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn provision_messages_are_passed_through_as_sentences() {
+        let n = explain(
+            &Error::Provision("no pairing network in range".into()),
+            During::Provisioning,
+        );
+        assert_eq!(n.what, "No pairing network in range.");
+    }
+
+    #[test]
+    fn steps_follow_the_stage() {
+        let s = steps(&Stage::Searching, None, false);
+        assert_eq!(s.map(|s| s.status), [Status::Working, Status::Waiting, Status::Waiting]);
+
+        let s = steps(
+            &Stage::NeedsWifi {
+                pairing_network: "yeelink-light-color1_miap0000".into(),
+                creds: None,
+            },
+            Some("yeelink-light-color1_miap0000"),
+            false,
+        );
+        assert_eq!(s.clone().map(|s| s.status), [Status::Done, Status::YourTurn, Status::Waiting]);
+        assert!(s[0].line.contains("yeelink-light-color1_miap0000"));
+
+        let s = steps(&Stage::Connecting, None, false);
+        assert_eq!(s[1].line, "Already on your Wi-Fi.");
+        let s = steps(&Stage::ConnectFailed(Notice::new("A.", "B.")), None, true);
+        assert_eq!(s.clone().map(|s| s.status), [Status::Done, Status::Done, Status::Failed]);
+        assert_eq!(s[2].next.as_deref(), Some("B."));
+    }
+}
