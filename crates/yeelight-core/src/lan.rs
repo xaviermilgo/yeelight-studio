@@ -14,9 +14,13 @@
 //! * Writes use the `"smooth"` effect with [`LanBulb::transition_ms`]
 //!   (default [`DEFAULT_TRANSITION_MS`]); `0` means `"sudden"`.
 //! * On an I/O failure, reconnect once and retry the command once.
-//! * `state()` first runs [`crate::discovery::probe`] with
-//!   [`STATE_PROBE_TIMEOUT`]; failure returns `Error::Unreachable` fast
-//!   instead of waiting out the socket timeout.
+//! * `state()` fails fast for an unreachable bulb instead of waiting out the
+//!   socket timeout: with no open connection it first runs
+//!   [`crate::discovery::probe`] with [`STATE_PROBE_TIMEOUT`]; with an open
+//!   connection it sends `get_prop` on it with [`STATE_PROBE_TIMEOUT`] as
+//!   the reply deadline, and only probes if that fails. (Probing on every
+//!   poll costs the bulb one of its four connection slots each time, and
+//!   the bulb is slow to release them.)
 //! * Setters turn the light on first when it is off (the bulb rejects them
 //!   otherwise), per the [`LightBackend`] contract.
 
@@ -211,11 +215,11 @@ impl LanBulb {
     /// Send one command and wait for its reply, reconnecting and retrying
     /// once if the first attempt fails with an I/O error.
     fn call(&mut self, method: &str, params: &[Value]) -> Result<Vec<Value>> {
-        match self.call_once(method, params) {
+        match self.call_once(method, params, IO_TIMEOUT) {
             Err(Error::Io(e)) => {
                 log::info!("{method} to {} failed ({e}); reconnecting", self.addr);
                 self.drop_conn();
-                let retry = self.call_once(method, params);
+                let retry = self.call_once(method, params, IO_TIMEOUT);
                 if matches!(retry, Err(Error::Io(_))) {
                     self.drop_conn();
                 }
@@ -225,7 +229,12 @@ impl LanBulb {
         }
     }
 
-    fn call_once(&mut self, method: &str, params: &[Value]) -> Result<Vec<Value>> {
+    fn call_once(
+        &mut self,
+        method: &str,
+        params: &[Value],
+        timeout: Duration,
+    ) -> Result<Vec<Value>> {
         self.sync_notifications();
         let id = self.next_id;
         self.next_id += 1;
@@ -234,7 +243,7 @@ impl LanBulb {
 
         let conn = self.ensure_conn()?;
         conn.send(request.as_bytes())?;
-        let deadline = Instant::now() + IO_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             let line = self.conn.as_mut().expect("connected").read_line(deadline)?;
             match parse_message(&line) {
@@ -317,14 +326,33 @@ impl LanBulb {
 
 impl LightBackend for LanBulb {
     fn state(&mut self) -> Result<LightState> {
-        // The socket timeouts are generous; this turns a missing bulb into
-        // a one-second failure for the UI's poll loop.
-        if !probe_addr(self.addr, STATE_PROBE_TIMEOUT) {
-            self.drop_conn();
-            return Err(Error::Unreachable(*self.addr.ip()));
-        }
         let params: Vec<Value> = STATE_PROPS.iter().map(|&p| p.into()).collect();
-        let values = self.call("get_prop", &params)?;
+
+        // Fast path: ask on the open connection with a short deadline, so a
+        // bulb that vanished costs about a second without opening a probe
+        // connection on every poll. Only an I/O failure falls through.
+        self.sync_notifications();
+        let mut fast = None;
+        if self.conn.is_some() {
+            match self.call_once("get_prop", &params, STATE_PROBE_TIMEOUT) {
+                Err(Error::Io(e)) => {
+                    log::debug!("get_prop on the open connection failed ({e})");
+                    self.drop_conn();
+                }
+                other => fast = Some(other),
+            }
+        }
+        let values = match fast {
+            Some(result) => result?,
+            None => {
+                // No usable connection: probe before (re)connecting, since
+                // the connect and socket timeouts are generous.
+                if !probe_addr(self.addr, STATE_PROBE_TIMEOUT) {
+                    return Err(Error::Unreachable(*self.addr.ip()));
+                }
+                self.call("get_prop", &params)?
+            }
+        };
         let state = state_from_props(&values)?;
         self.known.power = state.power;
         self.known.flowing = Some(state.flowing);
@@ -1232,6 +1260,54 @@ mod tests {
         assert!(matches!(bulb.state(), Err(Error::Unreachable(_))));
         assert!(matches!(bulb.set_power(true), Err(Error::Unreachable(_))));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn polling_reuses_the_open_connection() {
+        let fake = FakeBulb::simple("on");
+        let mut bulb = fake.connect();
+        for _ in 0..3 {
+            bulb.state().unwrap();
+        }
+        // One connection total: no reachability probe per poll.
+        assert_eq!(fake.connections_used(), [0]);
+        assert_eq!(fake.methods(), ["get_prop", "get_prop", "get_prop"]);
+    }
+
+    #[test]
+    fn state_after_a_dropped_connection_probes_and_reconnects() {
+        let mut first = true;
+        let fake = FakeBulb::start(move |req| {
+            if std::mem::take(&mut first) {
+                Reply::Hangup
+            } else {
+                Reply::Lines(vec![get_prop_reply(req, "on")])
+            }
+        });
+        let mut bulb = fake.connect();
+        assert!(bulb.state().unwrap().is_on());
+        // Connection 0 hung up; 1 was the probe; 2 answered.
+        assert_eq!(fake.connections_used(), [0, 2]);
+    }
+
+    #[test]
+    fn silent_open_connection_fails_over_quickly() {
+        // The bulb accepts but never answers on the first connection, as
+        // when it has gone away without a FIN; the fast path gives up after
+        // STATE_PROBE_TIMEOUT instead of IO_TIMEOUT.
+        let mut first = true;
+        let fake = FakeBulb::start(move |req| {
+            if std::mem::take(&mut first) {
+                Reply::Lines(vec![])
+            } else {
+                Reply::Lines(vec![get_prop_reply(req, "off")])
+            }
+        });
+        let mut bulb = fake.connect();
+        let start = Instant::now();
+        assert_eq!(bulb.state().unwrap().power, Power::Off);
+        let took = start.elapsed();
+        assert!(took >= STATE_PROBE_TIMEOUT && took < IO_TIMEOUT, "{took:?}");
     }
 
     #[test]
