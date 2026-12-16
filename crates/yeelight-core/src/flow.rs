@@ -117,10 +117,34 @@ impl Flow {
 /// coral, each transition taking `duration_ms` (clamped to
 /// `FLOW_SPEED_MIN_MS..=FLOW_SPEED_MAX_MS`) at `brightness` % (clamped to
 /// `1..=100`), `repeat = 0`.
-#[allow(unused_variables)] // stub: remove with the implementation
 pub fn party_flow(duration_ms: u32, brightness: u8) -> Flow {
-    todo!("feat/domain")
+    let duration_ms = duration_ms.clamp(FLOW_SPEED_MIN_MS, FLOW_SPEED_MAX_MS);
+    let brightness = clamp_brightness(brightness);
+    Flow {
+        repeat: 0,
+        end: FlowEnd::default(),
+        steps: PARTY_COLORS
+            .iter()
+            .map(|&rgb| FlowStep::Rgb {
+                rgb,
+                brightness,
+                duration_ms,
+            })
+            .collect(),
+    }
 }
+
+/// The party flow's colours, in order (the first repeats at the end so the
+/// loop closes smoothly).
+const PARTY_COLORS: [Rgb; 7] = [
+    Rgb::new(255, 0, 64),
+    Rgb::new(255, 128, 0),
+    Rgb::new(255, 255, 0),
+    Rgb::new(0, 255, 128),
+    Rgb::new(0, 128, 255),
+    Rgb::new(128, 0, 255),
+    Rgb::new(255, 0, 64),
+];
 
 #[cfg(test)]
 mod tests {
@@ -151,5 +175,45 @@ mod tests {
         );
         assert_eq!(flow.protocol_count(), 6);
         assert_eq!(flow.end.code(), 1);
+    }
+
+    #[test]
+    fn party_flow_matches_legacy() {
+        let flow = party_flow(1200, 70);
+        assert_eq!(flow.repeat, 0);
+        assert_eq!(flow.protocol_count(), 0);
+        assert_eq!(
+            flow.expression(),
+            "1200,1,16711744,70,1200,1,16744448,70,1200,1,16776960,70,\
+             1200,1,65408,70,1200,1,33023,70,1200,1,8388863,70,1200,1,16711744,70"
+        );
+    }
+
+    #[test]
+    fn party_flow_clamps() {
+        // (requested ms, requested %, effective ms, effective %)
+        let table = [
+            (0, 0, 300, 1),
+            (299, 1, 300, 1),
+            (300, 50, 300, 50),
+            (600, 100, 600, 100),
+            (5000, 101, 5000, 100),
+            (5001, 255, 5000, 100),
+            (u32::MAX, 70, 5000, 70),
+        ];
+        for (ms, pct, want_ms, want_pct) in table {
+            let flow = party_flow(ms, pct);
+            assert_eq!(flow.steps.len(), 7);
+            for step in &flow.steps {
+                match *step {
+                    FlowStep::Rgb {
+                        brightness,
+                        duration_ms,
+                        ..
+                    } => assert_eq!((duration_ms, brightness), (want_ms, want_pct), "{ms} {pct}"),
+                    other => panic!("unexpected step {other:?}"),
+                }
+            }
+        }
     }
 }
