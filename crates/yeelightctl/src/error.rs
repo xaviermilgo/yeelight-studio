@@ -97,11 +97,18 @@ fn bulb_error(f: &mut fmt::Formatter<'_>, err: &Error) -> fmt::Result {
         {
             write!(
                 f,
-                "The bulb accepted the connection but did not reply in time; it allows \
-                 only a few connections at once, so close other apps controlling it, \
-                 wait a few seconds and try again."
+                "The bulb accepted the connection but did not reply; it sometimes \
+                 stops answering commands for several minutes while still on the \
+                 network, so wait a few minutes and try again."
             )
         }
+        // Seen when all of the bulb's connection slots are taken: it
+        // accepts, then hangs up at once.
+        Error::Io(io) if io.kind() == io::ErrorKind::UnexpectedEof => write!(
+            f,
+            "The bulb hung up without replying; it allows only four connections \
+             at once, so close other apps controlling it and try again."
+        ),
         Error::Io(_) => write!(
             f,
             "Lost contact with the bulb ({}); {REACH_HINT}, then try again.",
@@ -218,9 +225,19 @@ mod tests {
         for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
             let message = CliError::Bulb(Error::Io(io::Error::from(kind))).to_string();
             assert_plain(&message);
-            assert!(message.contains("did not reply in time"), "{message}");
+            assert!(message.contains("did not reply"), "{message}");
+            assert!(message.contains("wait a few minutes"), "{message}");
             assert!(!message.contains("os error"), "{message}");
         }
+
+        let eof = Error::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "bulb closed the connection",
+        ));
+        let message = CliError::Bulb(eof).to_string();
+        assert_plain(&message);
+        assert!(message.contains("hung up"), "{message}");
+        assert!(message.contains("four connections"), "{message}");
     }
 
     #[test]
