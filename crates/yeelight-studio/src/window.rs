@@ -74,7 +74,8 @@ fn icon() -> IconData {
             let d = ((x as f32 - c).hypot(y as f32 - c)) / c;
             let glow = (1.0 - d).clamp(0.0, 1.0);
             let a = ((1.0 - d) * 24.0).clamp(0.0, 1.0);
-            let warm = Lin::from_srgb8(255, 176, 92).lerp(Lin::from_srgb8(255, 236, 200), glow * glow);
+            let warm =
+                Lin::from_srgb8(255, 176, 92).lerp(Lin::from_srgb8(255, 236, 200), glow * glow);
             let [r, g, b] = warm.to_srgb8();
             rgba.extend_from_slice(&[r, g, b, (a * 255.0) as u8]);
         }
@@ -96,6 +97,11 @@ struct WindowApp<'a> {
 
 impl eframe::App for WindowApp<'_> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut RawInput) {
+        // Under a bare X server there is no window manager to give the
+        // window focus, and egui shows no widget focus without it.
+        if self.script.is_some() {
+            raw.focused = true;
+        }
         ui::note_navigation(raw, &mut self.keyboard_nav);
         if self.studio.connected() && !self.studio.details_open {
             let taken = ui::take_shortcuts(ctx, raw);
@@ -148,6 +154,8 @@ impl eframe::App for WindowApp<'_> {
         let look = Look {
             p: palette,
             keyboard: self.keyboard_nav,
+            field: frame.field,
+            screen: ctx.content_rect(),
         };
         let minute = ui::minute_of_day(studio.time_of_day());
 

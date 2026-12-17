@@ -14,9 +14,23 @@ pub struct Look {
     pub p: Palette,
     /// Focus rings show only after keyboard navigation.
     pub keyboard: bool,
+    /// The field this frame and the window it covers, for things drawn in
+    /// the field's own colour.
+    pub field: crate::contrast::FittedField,
+    pub screen: Rect,
 }
 
 impl Look {
+    /// The field's colour at `pos`.
+    pub fn field_at(&self, pos: egui::Pos2) -> Color32 {
+        let u = ((pos.x - self.screen.left()) / self.screen.width()).clamp(0.0, 1.0);
+        let v = ((pos.y - self.screen.top()) / self.screen.height()).clamp(0.0, 1.0);
+        self.field
+            .peak
+            .scale(crate::field::falloff(u, v))
+            .to_color32()
+    }
+
     pub fn ring(&self, ui: &Ui, rect: Rect, radius: f32) {
         ui.painter().rect_stroke(
             rect.expand(4.0),
@@ -133,10 +147,8 @@ pub fn toggle(ui: &mut Ui, look: &Look, on: bool, label: &str) -> Response {
     response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, label));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let track_rect = Rect::from_center_size(
-            pos2(rect.left() + track.x / 2.0, rect.center().y),
-            track,
-        );
+        let track_rect =
+            Rect::from_center_size(pos2(rect.left() + track.x / 2.0, rect.center().y), track);
         let r = track.y / 2.0;
         if on {
             painter.rect_filled(track_rect, CornerRadius::same(127), p.fg);
@@ -205,7 +217,13 @@ pub fn line_edit(
 
 /// A thin monochrome slider. Returns the response and the new fraction
 /// while it is being changed.
-pub fn line_slider(ui: &mut Ui, look: &Look, id: Id, t: f32, width: f32) -> (Response, Option<f32>) {
+pub fn line_slider(
+    ui: &mut Ui,
+    look: &Look,
+    id: Id,
+    t: f32,
+    width: f32,
+) -> (Response, Option<f32>) {
     let p = look.p;
     let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
     let response = ui.interact(rect, id, Sense::click_and_drag());
@@ -254,7 +272,10 @@ pub fn line_slider(ui: &mut Ui, look: &Look, id: Id, t: f32, width: f32) -> (Res
         painter.circle_filled(pos2(x, y), 6.5, p.fg);
         look.ring_if(ui, &response, rect, 8.0);
     }
-    (response.on_hover_cursor(egui::CursorIcon::PointingHand), new)
+    (
+        response.on_hover_cursor(egui::CursorIcon::PointingHand),
+        new,
+    )
 }
 
 /// Text placed at an anchor, for layouts done by hand.

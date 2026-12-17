@@ -3,8 +3,7 @@
 //! the current light.
 
 use eframe::egui::{
-    self, pos2, vec2, Color32, CursorIcon, Id, Key, Rect, Sense, Stroke, Ui, WidgetInfo,
-    WidgetType,
+    self, pos2, vec2, Color32, CursorIcon, Id, Key, Rect, Sense, Stroke, Ui, WidgetInfo, WidgetType,
 };
 use yeelight_core::{ColorMode, LightState, Scene, SceneColor};
 
@@ -12,19 +11,21 @@ use super::controls::{self, Kind, Look};
 use crate::app::Studio;
 use crate::theme;
 
-pub const SLOT: egui::Vec2 = vec2(68.0, 66.0);
+pub const SLOT: egui::Vec2 = vec2(62.0, 66.0);
 const DOT: f32 = 15.0;
 
 pub fn naming_id() -> Id {
     Id::new("scene-name")
 }
 
+/// A scene's dot: its colour at its brightness, mapped the way the field
+/// maps the light, so Night (4 %) reads deeper than Relax (40 %).
 pub fn scene_colour(scene: &Scene) -> Color32 {
     let c = match scene.kind {
         SceneColor::Ct(k) => yeelight_core::kelvin_to_rgb(k),
         SceneColor::Rgb(rgb) => rgb,
     };
-    Color32::from_rgb(c.r, c.g, c.b)
+    crate::field::peak_for(c, scene.brightness).to_color32()
 }
 
 /// The light is showing exactly this scene.
@@ -39,15 +40,28 @@ fn matches(scene: &Scene, light: &LightState) -> bool {
     }
 }
 
+/// How far the clipped edges fade into the field.
+const FADE: f32 = 36.0;
+
 pub fn shelf(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     if studio.naming.is_some() {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         naming_row(&mut child, look, studio);
         return;
     }
-    egui::ScrollArea::horizontal()
+    // The save slot is pinned at the right end; the dots scroll beside it.
+    let add_rect = Rect::from_min_size(
+        pos2(rect.right() - ADD_SLOT_WIDTH, rect.top()),
+        vec2(ADD_SLOT_WIDTH, SLOT.y),
+    );
+    let dots_rect = Rect::from_min_max(rect.min, pos2(add_rect.left(), rect.bottom()));
+    let mut add_ui = ui.new_child(egui::UiBuilder::new().max_rect(add_rect));
+    add_slot(&mut add_ui, look, studio);
+
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(dots_rect));
+    let output = egui::ScrollArea::horizontal()
         .id_salt("shelf")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.horizontal(|ui| {
@@ -67,16 +81,59 @@ pub fn shelf(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
                 if removed_at.is_some_and(|i| i >= saved.len()) {
                     undo_slot(ui, look, studio);
                 }
-                add_slot(ui, look, studio);
             });
         });
+
+    // Fade whichever edge has more dots beyond it, instead of a scroll bar.
+    let offset = output.state.offset.x;
+    let hidden = output.content_size.x - output.inner_rect.width();
+    let view = output.inner_rect;
+    if offset > 1.0 {
+        fade(ui, look, view, true);
+    }
+    if hidden - offset > 1.0 {
+        fade(ui, look, view, false);
+    }
+}
+
+/// A band at one edge of `view` that goes from clear to the field's own
+/// colour, so dots slide out of sight rather than being cut.
+fn fade(ui: &Ui, look: &Look, view: Rect, left: bool) {
+    let band = if left {
+        Rect::from_min_max(view.min, pos2(view.left() + FADE, view.bottom()))
+    } else {
+        Rect::from_min_max(pos2(view.right() - FADE, view.top()), view.max)
+    };
+    let mut mesh = egui::Mesh::default();
+    let steps = 6;
+    for j in 0..=steps {
+        let y = band.top() + band.height() * j as f32 / steps as f32;
+        for (x, opaque) in [(band.left(), left), (band.right(), !left)] {
+            let field = look.field_at(pos2(x, y));
+            let colour = if opaque {
+                field
+            } else {
+                field.gamma_multiply(0.0)
+            };
+            mesh.colored_vertex(pos2(x, y), colour);
+        }
+    }
+    for j in 0..steps as u32 {
+        let a = j * 2;
+        mesh.add_triangle(a, a + 1, a + 2);
+        mesh.add_triangle(a + 1, a + 3, a + 2);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 fn name_below(ui: &Ui, rect: Rect, name: &str, color: Color32) {
     let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), theme::small(), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 6.0);
     let galley = ui.painter().layout_job(job);
-    let pos = pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 2.0 * DOT + 10.0);
+    let pos = pos2(
+        rect.center().x - galley.size().x / 2.0,
+        rect.top() + 2.0 * DOT + 10.0,
+    );
     ui.painter().galley(pos, galley, color);
 }
 
@@ -93,7 +150,12 @@ fn slot(
     let id = Id::new(("scene", position, &scene.name));
     let response = ui.interact(rect, id, Sense::click());
     let label = if position < 9 {
-        format!("Scene {}, {} (key {})", scene.name, scene.brightness, position + 1)
+        format!(
+            "Scene {}, {} (key {})",
+            scene.name,
+            scene.brightness,
+            position + 1
+        )
     } else {
         format!("Scene {}", scene.name)
     };
@@ -104,8 +166,9 @@ fn slot(
     let painter = ui.painter();
     let grow = if response.hovered() { 1.5 } else { 0.0 };
     painter.circle_filled(centre, DOT + grow, scene_colour(scene));
-    // A hairline keeps a dot visible on a field of the same colour.
-    painter.circle_stroke(centre, DOT + grow, Stroke::new(1.0, p.faint(0.35)));
+    // A thin ring in the contrast tone keeps a dot apart from a field of
+    // the same colour.
+    painter.circle_stroke(centre, DOT + grow, Stroke::new(1.0, p.fg));
     if matches(scene, &studio.light) {
         painter.circle_stroke(centre, DOT + 5.0, Stroke::new(1.5, p.fg));
     }
@@ -172,9 +235,12 @@ fn undo_slot(ui: &mut Ui, look: &Look, studio: &mut Studio) {
     }
 }
 
+/// The save slot is wider so its label reads in full.
+pub const ADD_SLOT_WIDTH: f32 = 84.0;
+
 fn add_slot(ui: &mut Ui, look: &Look, studio: &mut Studio) {
     let p = look.p;
-    let (rect, _) = ui.allocate_exact_size(SLOT, Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ADD_SLOT_WIDTH, SLOT.y), Sense::hover());
     let response = ui.interact(rect, Id::new("save-scene-dot"), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Save scene"));
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -210,9 +276,9 @@ fn naming_row(ui: &mut Ui, look: &Look, studio: &mut Studio) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
-        let (dot_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(2.0 * DOT + 4.0), Sense::hover());
-        ui.painter()
-            .circle_filled(dot_rect.center(), DOT, preview);
+        let (dot_rect, _) =
+            ui.allocate_exact_size(egui::Vec2::splat(2.0 * DOT + 4.0), Sense::hover());
+        ui.painter().circle_filled(dot_rect.center(), DOT, preview);
         ui.painter()
             .circle_stroke(dot_rect.center(), DOT, Stroke::new(1.0, p.faint(0.35)));
         let mut name = studio.naming.clone().unwrap_or_default();
