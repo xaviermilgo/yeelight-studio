@@ -232,7 +232,9 @@ pub fn take_shortcuts(ctx: &Context, raw: &mut RawInput) -> Vec<Shortcut> {
     if took_space || took_digit.is_some() {
         raw.events.retain(|e| match e {
             Event::Text(t) => {
-                !(took_space && t == " ") && !took_digit.is_some_and(|n| *t == n.to_string())
+                let space = took_space && t == " ";
+                let digit = took_digit.is_some_and(|n| *t == n.to_string());
+                !(space || digit)
             }
             _ => true,
         });

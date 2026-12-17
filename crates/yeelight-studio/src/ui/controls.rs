@@ -181,6 +181,7 @@ pub fn toggle(ui: &mut Ui, look: &Look, on: bool, label: &str) -> Response {
 }
 
 /// A single-line text field: just the text and a line under it.
+#[allow(clippy::too_many_arguments)]
 pub fn line_edit(
     ui: &mut Ui,
     look: &Look,
