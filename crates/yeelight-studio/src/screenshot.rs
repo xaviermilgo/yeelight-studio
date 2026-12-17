@@ -24,6 +24,9 @@ const SCALE: f32 = 2.0;
 /// Frames to let a state settle (worker round trip, layout, field) before
 /// capturing.
 const SETTLE_FRAMES: u32 = 14;
+/// Wall time to let a state settle (a state read follows writes after
+/// half a second).
+const SETTLE_TIME: Duration = Duration::from_millis(900);
 /// Give up on the whole run after this long.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -123,7 +126,7 @@ fn shots() -> Vec<Shot> {
                 "Talking to the light.".to_owned(),
                 "No answer to the handshake after 7 tries.".to_owned(),
                 format!("Back on {}.", mock::DEMO_SSID),
-                "Wi-Fi setup failed: MiIO: handshake timed out".to_owned(),
+                "Wi-Fi setup stopped: the light's pairing handshake didn't finish.".to_owned(),
             ] {
                 s.push_log(line);
             }
@@ -135,6 +138,16 @@ fn shots() -> Vec<Shot> {
         shot("connected-details", |s, _, _| {
             s.apply_scene(&Scene::ct("", 3400, 60));
             s.details_open = true;
+            s.log.clear();
+            for line in [
+                "Looking for the light on this network.".to_owned(),
+                format!("Found Reading lamp at {}.", mock::DEMO_IP),
+                "Connected.".to_owned(),
+                "A change didn't reach the light: the light didn't reply in time.".to_owned(),
+                "Sent it again; the light has it now.".to_owned(),
+            ] {
+                s.push_log(line);
+            }
         }),
         Shot {
             name: "small-window",
@@ -172,6 +185,7 @@ pub struct Script {
     started: Instant,
     pub failed: bool,
     scale_set: bool,
+    prepared_at: Instant,
 }
 
 impl Script {
@@ -185,6 +199,7 @@ impl Script {
             started: Instant::now(),
             failed: false,
             scale_set: false,
+            prepared_at: Instant::now(),
         }
     }
 
@@ -246,16 +261,20 @@ impl Script {
                 *keyboard_nav = false;
                 ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
                 let shot = &self.shots[self.index];
-                let native = Self::native_ppp(ctx);
+                // In points, which the zoom factor already scales.
                 let [w, h] = shot.size;
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
-                    w * SCALE / native,
-                    h * SCALE / native,
-                )));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w, h)));
                 (shot.prepare)(studio, ctx, keyboard_nav);
+                self.prepared_at = Instant::now();
                 self.phase = Phase::Settle(0);
             }
             Phase::Settle(n) => {
+                // Hold keyboard focus on the hue ribbon for this shot, as a
+                // Tab press would leave it.
+                if self.shots[self.index].name == "keyboard-focus" {
+                    *keyboard_nav = true;
+                    ctx.memory_mut(|m| m.request_focus(light::hue_id()));
+                }
                 let [w, h] = self.shots[self.index].size;
                 let rect = ctx.content_rect();
                 let sized = (rect.width() - w).abs() < 1.0 && (rect.height() - h).abs() < 1.0;
@@ -267,7 +286,8 @@ impl Script {
                         rect.size()
                     );
                 }
-                if n >= SETTLE_FRAMES && sized && idle {
+                let waited = self.prepared_at.elapsed() >= SETTLE_TIME;
+                if n >= SETTLE_FRAMES && sized && idle && waited {
                     ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::new(self.index)));
                     self.phase = Phase::Capturing;
                 } else {
@@ -326,7 +346,7 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let waker = Waker::default();
     let mut connector = DemoConnector::new(Scenario::Connected, Duration::ZERO);
     connector.time = Some(evening());
-    let worker = worker::spawn(Box::new(connector), waker.clone());
+    let worker = worker::spawn_with_budget(Box::new(connector), waker.clone(), 10_000);
     let prefs = Preferences {
         room: "Living room".to_owned(),
         scenes: mock::demo_scenes(),
