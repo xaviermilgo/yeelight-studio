@@ -316,6 +316,7 @@ impl Studio {
             SceneColor::Rgb(rgb) => {
                 self.light.rgb = rgb;
                 self.light.color_mode = ColorMode::Rgb;
+                self.last_hue = crate::model::hue_sat(rgb).0.round() as u16 % 360;
             }
         }
         let seq = self.worker.send(Command::Scene(scene.clone()));
@@ -537,7 +538,8 @@ impl Studio {
             self.brightness_out.due_in(now),
             self.color_out.due_in(now),
             self.flow_out.due_in(now),
-            self.scroll_settle_at.map(|at| at.saturating_duration_since(now)),
+            self.scroll_settle_at
+                .map(|at| at.saturating_duration_since(now)),
             self.note
                 .as_ref()
                 .map(|n| (n.at + NOTE_FOR).saturating_duration_since(now)),
@@ -604,13 +606,11 @@ impl Studio {
     fn take_report(&mut self, report: &LightState, done: u64) {
         let held = self.held();
         self.light = crate::model::reconcile(&self.light, report, done, &self.touched, held);
-        if !self.light.flowing && done >= self.touched.flow && self.rhythm.flow_ended_elsewhere()
-        {
+        if !self.light.flowing && done >= self.touched.flow && self.rhythm.flow_ended_elsewhere() {
             self.flow = None;
             self.set_note("Colour flow stopped.");
         }
-        if matches!(self.light.color_mode, ColorMode::Rgb | ColorMode::Hsv)
-            && !self.dragging.color
+        if matches!(self.light.color_mode, ColorMode::Rgb | ColorMode::Hsv) && !self.dragging.color
         {
             let (h, s) = crate::model::hue_sat(self.light.rgb);
             if s > 0.05 {
