@@ -92,6 +92,44 @@ pub fn explain(error: &Error, during: During) -> Notice {
     }
 }
 
+/// What went wrong, in plain words, for the details log. More specific
+/// than [`explain`], but still a sentence a person can read: no protocol
+/// names and no raw error text. The raw error goes to the program's log.
+pub fn cause(error: &Error) -> String {
+    match error {
+        Error::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            "the light didn't reply in time".to_owned()
+        }
+        Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            "the light refused the connection, which usually means LAN control is off".to_owned()
+        }
+        Error::Io(_) => "the connection to the light dropped".to_owned(),
+        Error::Json(_) | Error::Protocol(_) => {
+            "the light sent a reply that couldn't be read".to_owned()
+        }
+        Error::NotFound => "no light answered".to_owned(),
+        Error::Unreachable(ip) => format!("nothing answered at {ip}"),
+        Error::Bulb { .. } => "the light turned the command down".to_owned(),
+        Error::InvalidInput(_) => "a value was out of range".to_owned(),
+        Error::Command { .. } => "this computer's network settings couldn't be read".to_owned(),
+        Error::Miio(_) => "the light's pairing handshake didn't finish".to_owned(),
+        Error::Provision(message) => {
+            let s = sentence(message);
+            let mut chars = s.trim_end_matches('.').chars();
+            match chars.next() {
+                Some(c) => c.to_lowercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+        _ => "something unexpected happened".to_owned(),
+    }
+}
+
 /// Capitalise the first letter and end with a full stop.
 fn sentence(text: &str) -> String {
     let text = text.trim().trim_end_matches('.');
@@ -302,8 +340,14 @@ mod tests {
     fn errors_are_explained_without_jargon() {
         let cases = [
             (Error::NotFound, During::Searching),
-            (Error::Unreachable(Ipv4Addr::new(192, 0, 2, 1)), During::Connecting),
-            (Error::Miio("handshake timed out".into()), During::Provisioning),
+            (
+                Error::Unreachable(Ipv4Addr::new(192, 0, 2, 1)),
+                During::Connecting,
+            ),
+            (
+                Error::Miio("handshake timed out".into()),
+                During::Provisioning,
+            ),
             (
                 Error::Command {
                     program: "nmcli".into(),
@@ -319,18 +363,56 @@ mod tests {
                 },
                 During::Controlling,
             ),
-            (Error::Provision("no pairing network in range".into()), During::Provisioning),
+            (
+                Error::Provision("no pairing network in range".into()),
+                During::Provisioning,
+            ),
         ];
         for (e, during) in cases {
             let n = explain(&e, during);
             for text in [&n.what, &n.next] {
                 assert!(text.ends_with('.'), "{text}");
                 assert!(text.chars().next().unwrap().is_uppercase(), "{text}");
-                for jargon in ["error", "Error", "MiIO", "nmcli", "json", "timed out", "sorry", "Sorry"] {
+                for jargon in [
+                    "error",
+                    "Error",
+                    "MiIO",
+                    "nmcli",
+                    "json",
+                    "timed out",
+                    "sorry",
+                    "Sorry",
+                ] {
                     assert!(!text.contains(jargon), "{text}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn log_causes_are_plain() {
+        let cases = [
+            Error::Miio("handshake timed out".into()),
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "os error 11",
+            )),
+            Error::Command {
+                program: "nmcli".into(),
+                message: "x".into(),
+            },
+            Error::Protocol("bad json".into()),
+        ];
+        for e in cases {
+            let c = cause(&e);
+            for jargon in ["MiIO", "nmcli", "os error", "json", "JSON"] {
+                assert!(!c.contains(jargon), "{c}");
+            }
+        }
+        assert_eq!(
+            cause(&Error::Miio("x".into())),
+            "the light's pairing handshake didn't finish"
+        );
     }
 
     #[test]
@@ -345,7 +427,10 @@ mod tests {
     #[test]
     fn steps_follow_the_stage() {
         let s = steps(&Stage::Searching, None, false);
-        assert_eq!(s.map(|s| s.status), [Status::Working, Status::Waiting, Status::Waiting]);
+        assert_eq!(
+            s.map(|s| s.status),
+            [Status::Working, Status::Waiting, Status::Waiting]
+        );
 
         let s = steps(
             &Stage::NeedsWifi {
@@ -355,13 +440,19 @@ mod tests {
             Some("yeelink-light-color1_miap0000"),
             false,
         );
-        assert_eq!(s.clone().map(|s| s.status), [Status::Done, Status::YourTurn, Status::Waiting]);
+        assert_eq!(
+            s.clone().map(|s| s.status),
+            [Status::Done, Status::YourTurn, Status::Waiting]
+        );
         assert!(s[0].line.contains("yeelink-light-color1_miap0000"));
 
         let s = steps(&Stage::Connecting, None, false);
         assert_eq!(s[1].line, "Already on your Wi-Fi.");
         let s = steps(&Stage::ConnectFailed(Notice::new("A.", "B.")), None, true);
-        assert_eq!(s.clone().map(|s| s.status), [Status::Done, Status::Done, Status::Failed]);
+        assert_eq!(
+            s.clone().map(|s| s.status),
+            [Status::Done, Status::Done, Status::Failed]
+        );
         assert_eq!(s[2].next.as_deref(), Some("B."));
     }
 }

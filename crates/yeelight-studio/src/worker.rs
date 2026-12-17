@@ -25,11 +25,11 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use yeelight_core::chrono::NaiveTime;
 use yeelight_core::{
-    BulbInfo, DetectedState, Error, Flow, LightBackend, LightState, ProvisionOutcome, Result,
-    Rgb, Scene, WifiCreds,
+    BulbInfo, DetectedState, Error, Flow, LightBackend, LightState, ProvisionOutcome, Result, Rgb,
+    Scene, WifiCreds,
 };
 
-use crate::setup::{explain, Notice, Stage};
+use crate::setup::{cause, explain, Notice, Stage};
 
 /// How often the bulb's state is read while connected.
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
@@ -65,7 +65,10 @@ pub enum Command {
     /// Look for the light (step 1 of setup).
     Search,
     /// Put the light on this Wi-Fi (step 2), then connect (step 3).
-    Provision { ssid: String, password: String },
+    Provision {
+        ssid: String,
+        password: String,
+    },
     /// Connect to a light that should already be on the LAN (step 3 again).
     Connect,
 }
@@ -200,7 +203,7 @@ impl Connector for LanConnector {
         match yeelight_core::provision::connect_and_verify(Some(ip), progress) {
             Ok((bulb, state)) => Some(lan_link(bulb, state)),
             Err(e) => {
-                progress(&format!("No answer at the last address ({e})."));
+                progress(&format!("No answer at the last address: {}.", cause(&e)));
                 None
             }
         }
@@ -296,9 +299,10 @@ fn cost(cmd: &Command) -> usize {
         // stop_flow, power, colour, brightness
         Command::Scene(_) => 4,
         Command::Daylight(true) => 2,
-        Command::Daylight(false) | Command::Search | Command::Provision { .. } | Command::Connect => {
-            0
-        }
+        Command::Daylight(false)
+        | Command::Search
+        | Command::Provision { .. }
+        | Command::Connect => 0,
         _ => 1,
     }
 }
@@ -327,6 +331,16 @@ pub fn coalesce(batch: Vec<Envelope>) -> Vec<Envelope> {
 
 /// Start the worker. It begins by looking for the light.
 pub fn spawn(connector: Box<dyn Connector>, waker: Waker) -> WorkerHandle {
+    spawn_with_budget(connector, waker, BUDGET_PER_MINUTE)
+}
+
+/// [`spawn`] with a different command budget (the screenshot run changes
+/// the in-memory light far faster than a person would).
+pub fn spawn_with_budget(
+    connector: Box<dyn Connector>,
+    waker: Waker,
+    per_minute: usize,
+) -> WorkerHandle {
     let (tx, cmd_rx) = mpsc::channel();
     let (ev_tx, rx) = mpsc::channel();
     let worker = Worker {
@@ -334,7 +348,7 @@ pub fn spawn(connector: Box<dyn Connector>, waker: Waker) -> WorkerHandle {
         bulb: None,
         out: ev_tx,
         waker,
-        budget: Budget::new(BUDGET_PER_MINUTE, Duration::from_secs(60)),
+        budget: Budget::new(per_minute, Duration::from_secs(60)),
         done: 0,
         daylight: false,
         last_daylight: None,
@@ -430,7 +444,10 @@ impl Worker {
     }
 
     fn connected(&mut self, (bulb, info, state): Link) {
-        self.emit(Event::Log(format!("Connected to {} at {}.", info.name, info.ip)));
+        self.emit(Event::Log(format!(
+            "Connected to {} at {}.",
+            info.name, info.ip
+        )));
         self.bulb = Some((bulb, info.clone()));
         self.failures = 0;
         self.next_poll = Instant::now() + POLL_EVERY;
@@ -451,7 +468,7 @@ impl Worker {
                 match self.connector.connect(Some(info.ip), &mut progress) {
                     Ok(link) => self.connected(link),
                     Err(e) => {
-                        progress(&format!("Connecting failed: {e}"));
+                        progress(&format!("Connecting stopped: {}.", cause(&e)));
                         self.emit(Event::Setup(Stage::ConnectFailed(explain(
                             &e,
                             crate::setup::During::Connecting,
@@ -463,7 +480,10 @@ impl Worker {
                 let creds = match self.connector.wifi_creds() {
                     Ok(creds) => creds,
                     Err(e) => {
-                        progress(&format!("Could not read this computer's Wi-Fi: {e}"));
+                        progress(&format!(
+                            "Couldn't read this computer's Wi-Fi details: {}.",
+                            cause(&e)
+                        ));
                         None
                     }
                 };
@@ -472,14 +492,14 @@ impl Worker {
                     creds,
                 }));
             }
-            Ok(DetectedState::Lost { ip }) => {
-                self.emit(Event::Setup(Stage::NotFound { last_seen: Some(ip) }))
-            }
+            Ok(DetectedState::Lost { ip }) => self.emit(Event::Setup(Stage::NotFound {
+                last_seen: Some(ip),
+            })),
             Ok(DetectedState::NotFound) => {
                 self.emit(Event::Setup(Stage::NotFound { last_seen: None }))
             }
             Err(e) => {
-                progress(&format!("Search failed: {e}"));
+                progress(&format!("The search stopped: {}.", cause(&e)));
                 self.emit(Event::Setup(Stage::SearchFailed(explain(
                     &e,
                     crate::setup::During::Searching,
@@ -500,7 +520,7 @@ impl Worker {
                 self.wait_and_connect();
             }
             Err(e) => {
-                progress(&format!("Wi-Fi setup failed: {e}"));
+                progress(&format!("Wi-Fi setup stopped: {}.", cause(&e)));
                 self.emit(Event::Setup(Stage::ProvisionFailed(explain(
                     &e,
                     crate::setup::During::Provisioning,
@@ -515,7 +535,7 @@ impl Worker {
         match self.connector.wait_and_connect(&mut progress) {
             Ok(link) => self.connected(link),
             Err(e) => {
-                progress(&format!("Connecting failed: {e}"));
+                progress(&format!("Connecting stopped: {}.", cause(&e)));
                 self.emit(Event::Setup(Stage::ConnectFailed(explain(
                     &e,
                     crate::setup::During::Connecting,
@@ -587,7 +607,10 @@ impl Worker {
 
     fn write_failed(&mut self, e: &Error) {
         log::warn!("worker: command failed: {e}");
-        self.emit(Event::Log(format!("A command failed: {e}")));
+        self.emit(Event::Log(format!(
+            "A change didn't reach the light: {}.",
+            cause(e)
+        )));
         self.failures += 1;
         if is_link_error(e) {
             self.lost();
@@ -626,12 +649,12 @@ impl Worker {
             if wait.is_zero() {
                 self.budget.spend(2, now);
                 if let Some((bulb, _)) = self.bulb.as_mut() {
-                    let r = bulb.set_ct(ct).and_then(|()| bulb.set_brightness(brightness));
+                    let r = bulb
+                        .set_ct(ct)
+                        .and_then(|()| bulb.set_brightness(brightness));
                     match r {
                         Ok(()) => {
-                            self.emit(Event::Log(format!(
-                                "Daylight: {ct} K at {brightness} %."
-                            )));
+                            self.emit(Event::Log(format!("Daylight: {ct} K at {brightness} %.")));
                             self.next_poll = now;
                         }
                         Err(e) => self.write_failed(&e),
@@ -714,7 +737,10 @@ mod tests {
         let out = coalesce(batch);
         assert_eq!(
             out,
-            vec![env(3, Command::Scene(scene)), env(4, Command::Brightness(50))]
+            vec![
+                env(3, Command::Scene(scene)),
+                env(4, Command::Brightness(50))
+            ]
         );
     }
 
@@ -725,7 +751,10 @@ mod tests {
         assert_eq!(b.wait_for(1, t0), Duration::ZERO);
         b.spend(3, t0);
         assert_eq!(b.available(t0), 0);
-        assert_eq!(b.wait_for(1, t0 + Duration::from_secs(10)), Duration::from_secs(50));
+        assert_eq!(
+            b.wait_for(1, t0 + Duration::from_secs(10)),
+            Duration::from_secs(50)
+        );
         assert_eq!(b.available(t0 + Duration::from_secs(60)), 3);
     }
 
