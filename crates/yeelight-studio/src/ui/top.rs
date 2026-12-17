@@ -5,8 +5,7 @@ use std::f32::consts::TAU;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, pos2, vec2, CursorIcon, Id, Key, Rect, Sense, Shape, Stroke, Ui, WidgetInfo,
-    WidgetType,
+    self, pos2, vec2, CursorIcon, Id, Key, Rect, Sense, Shape, Stroke, Ui, WidgetInfo, WidgetType,
 };
 
 use super::controls::{self, Kind, Look};
@@ -49,12 +48,19 @@ pub fn top_edge(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
         .painter()
         .layout_no_wrap(word.to_owned(), theme::small(), p.fg);
     let word_rect = Rect::from_min_size(
-        pos2(right - galley.size().x, rect.center().y - galley.size().y / 2.0),
+        pos2(
+            right - galley.size().x,
+            rect.center().y - galley.size().y / 2.0,
+        ),
         galley.size(),
     );
     let word_left = word_rect.left();
     if clickable {
-        let response = ui.interact(word_rect.expand(6.0), Id::new("connection-word"), Sense::click());
+        let response = ui.interact(
+            word_rect.expand(6.0),
+            Id::new("connection-word"),
+            Sense::click(),
+        );
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, word));
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
         if response.hovered() || response.has_focus() {
@@ -121,10 +127,18 @@ fn room_name(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
         pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
         vec2(galley.size().x.min(rect.width()), galley.size().y),
     );
-    let response = ui.interact(text_rect.expand(4.0), room_id().with("label"), Sense::click());
+    let response = ui.interact(
+        text_rect.expand(4.0),
+        room_id().with("label"),
+        Sense::click(),
+    );
     let room = studio.prefs.room.clone();
     response.widget_info(|| {
-        WidgetInfo::labeled(WidgetType::Button, true, format!("Room name, {room}. Rename"))
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            true,
+            format!("Room name, {room}. Rename"),
+        )
     });
     let response = response
         .on_hover_cursor(CursorIcon::Text)
@@ -157,12 +171,20 @@ fn power_button(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
             WidgetType::Checkbox,
             true,
             on,
-            if on { "Turn the light off" } else { "Turn the light on" },
+            if on {
+                "Turn the light off"
+            } else {
+                "Turn the light on"
+            },
         )
     });
     let response = response
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if on { "Turn off (Space)" } else { "Turn on (Space)" });
+        .on_hover_text(if on {
+            "Turn off (Space)"
+        } else {
+            "Turn on (Space)"
+        });
     let painter = ui.painter();
     let c = rect.center();
     let r = rect.width() / 2.0;
@@ -184,7 +206,10 @@ fn power_button(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
         .collect();
     let stroke = Stroke::new(1.8, glyph);
     painter.add(Shape::line(points, stroke));
-    painter.line_segment([c - vec2(0.0, ring * 1.25), c - vec2(0.0, ring * 0.15)], stroke);
+    painter.line_segment(
+        [c - vec2(0.0, ring * 1.25), c - vec2(0.0, ring * 0.15)],
+        stroke,
+    );
     look.ring_if(ui, &response, rect, r + 2.0);
     if response.clicked() {
         studio.toggle_power();

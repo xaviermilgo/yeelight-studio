@@ -75,7 +75,10 @@ fn reduced_motion_from_env() -> bool {
 }
 
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn")).init();
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn"),
+    )
+    .init();
 
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,

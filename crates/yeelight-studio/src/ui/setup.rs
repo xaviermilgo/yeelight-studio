@@ -38,7 +38,11 @@ pub fn setup(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
             );
             ui.add_space(22.0);
 
-            let shown = steps(&stage, studio.pairing_network.as_deref(), studio.provisioned);
+            let shown = steps(
+                &stage,
+                studio.pairing_network.as_deref(),
+                studio.provisioned,
+            );
             for (i, step) in shown.iter().enumerate() {
                 step_view(ui, look, studio, &stage, i, step);
                 ui.add_space(20.0);
@@ -88,7 +92,13 @@ fn step_view(
         }
         Status::Waiting => (p.muted, theme::body()),
     };
-    painter.text(centre, Align2::CENTER_CENTER, number, number_font, text_colour);
+    painter.text(
+        centre,
+        Align2::CENTER_CENTER,
+        number,
+        number_font,
+        text_colour,
+    );
 
     ui.horizontal(|ui| {
         ui.add_space(gutter);
@@ -143,7 +153,14 @@ fn wifi_form(ui: &mut Ui, look: &Look, studio: &mut Studio) {
     let field_w = (ui.available_width() - label_w - 8.0).clamp(140.0, 260.0);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(label_w, 28.0), egui::Sense::hover());
-        controls::paint_text(ui, r.left_center(), Align2::LEFT_CENTER, "Network", theme::body(), p.fg);
+        controls::paint_text(
+            ui,
+            r.left_center(),
+            Align2::LEFT_CENTER,
+            "Network",
+            theme::body(),
+            p.fg,
+        );
         controls::line_edit(
             ui,
             look,
@@ -158,7 +175,14 @@ fn wifi_form(ui: &mut Ui, look: &Look, studio: &mut Studio) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(label_w, 28.0), egui::Sense::hover());
-        controls::paint_text(ui, r.left_center(), Align2::LEFT_CENTER, "Password", theme::body(), p.fg);
+        controls::paint_text(
+            ui,
+            r.left_center(),
+            Align2::LEFT_CENTER,
+            "Password",
+            theme::body(),
+            p.fg,
+        );
         controls::line_edit(
             ui,
             look,
