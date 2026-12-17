@@ -10,6 +10,7 @@
 //! with one tone.
 
 use eframe::egui::Color32;
+#[cfg(test)]
 use yeelight_core::Rgb;
 
 /// WCAG contrast the field and its text must reach. The floor is 4.5:1; the
@@ -320,14 +321,14 @@ mod tests {
     #[test]
     fn named_hard_cases() {
         for (r, g, b) in [
-            (255, 0, 0),     // pure red
-            (180, 0, 0),     // red at mid brightness
-            (0, 255, 0),     // pure green
-            (0, 150, 0),     // green at mid brightness
-            (0, 110, 0),     // green, darker
-            (0, 128, 255),   // azure
-            (255, 0, 255),   // magenta
-            (128, 128, 128), // mid grey
+            (255, 0, 0),        // pure red
+            (180, 0, 0),        // red at mid brightness
+            (0, 255, 0),        // pure green
+            (0, 150, 0),        // green at mid brightness
+            (0, 110, 0),        // green, darker
+            (0, 128, 255),      // azure
+            (255, 0, 255),      // magenta
+            (128, 128, 128),    // mid grey
             (0x23, 0x2B, 0x45), // dusk
             (255, 255, 255),
             (0, 0, 0),

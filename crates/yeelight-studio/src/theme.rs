@@ -7,10 +7,7 @@
 //! The type scale has four steps: the numeral (which scales with the
 //! window), [`TITLE`], [`BODY`] and [`SMALL`].
 
-use eframe::egui::{
-    self, Color32, FontData, FontDefinitions, FontFamily, FontId,
-    Stroke, Visuals,
-};
+use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals};
 
 use crate::contrast::{FittedField, Tone};
 
@@ -119,9 +116,9 @@ pub fn apply_style(ctx: &egui::Context, palette: &Palette) {
     ctx.style_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(0.0, 0.0);
-        style.spacing.scroll = egui::style::ScrollStyle::floating();
-        style.spacing.scroll.floating_width = 3.0;
-        style.spacing.scroll.bar_inner_margin = 2.0;
+        style.spacing.scroll = egui::style::ScrollStyle::thin();
+        style.spacing.scroll.bar_width = 3.0;
+        style.spacing.scroll.bar_inner_margin = 4.0;
         style.interaction.selectable_labels = false;
         style.text_styles = [
             (egui::TextStyle::Small, small()),

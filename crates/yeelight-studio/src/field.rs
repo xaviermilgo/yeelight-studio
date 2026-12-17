@@ -39,14 +39,18 @@ pub fn falloff(u: f32, v: f32) -> f32 {
 /// dark (a 1 % light still colours the room), close to full at 100 %.
 pub fn brightness_level(pct: u8) -> f32 {
     let b = f32::from(pct.clamp(1, 100)) / 100.0;
-    0.30 + 0.70 * b.powf(0.8)
+    0.46 + 0.54 * b.powf(0.8)
 }
 
 /// The field's peak for a colour shown at `pct` brightness.
 pub fn peak_for(rgb: Rgb, pct: u8) -> Lin {
     let max = f32::from(rgb.r.max(rgb.g).max(rgb.b)).max(1.0);
     let level = brightness_level(pct);
-    let ch = |c: u8| crate::contrast::srgb_to_linear(f32::from(c) / max * level);
+    // A dim light looks deeper in colour, not greyer: strengthen the
+    // chroma as brightness falls (2700 K at 10 % reads amber, not brown).
+    let b = f32::from(pct.clamp(1, 100)) / 100.0;
+    let depth = 1.0 + 0.8 * (1.0 - b);
+    let ch = |c: u8| crate::contrast::srgb_to_linear((f32::from(c) / max).powf(depth) * level);
     Lin::new(ch(rgb.r), ch(rgb.g), ch(rgb.b))
 }
 
