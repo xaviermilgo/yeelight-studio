@@ -3,12 +3,14 @@
 A small desktop app, tray icon and command-line tool for controlling a Yeelight colour bulb from Linux.
 Everything stays on your own network. You do not need a cloud account or the phone app.
 
-![The Yeelight Studio window, tinted warm and dim to match the light](docs/screenshots/on-warm-dim.png)
+<img src="docs/screenshots/on-warm-dim.png" width="320" alt="The Yeelight Studio window at 12 percent and 2700 K: the whole window is tinted warm brown to match the light, with the Warmth and Colour ribbons, Follow daylight and Colour flow switches, and the scene dots along the bottom">
+
+<img src="docs/screenshots/on-color-red.png" width="200" alt="The window turned red, showing the light set to #FF0000 at 100 percent"> <img src="docs/screenshots/off.png" width="200" alt="The window in dark blue with a large Off, when the light is switched off"> <img src="docs/screenshots/setup-wifi-step.png" width="200" alt="The Set up your light screen: step 1 Find the light is done, step 2 Put it on your Wi-Fi shows the network name, a hidden password and the Connect light to Wi-Fi button">
 
 ## What you need
 
 - Linux.
-- A Rust toolchain, version 1.91 or newer, to build it.
+- A Rust toolchain, version 1.91 or newer, to build it. No other packages are needed to build.
 - On GNOME, the AppIndicator extension, if you want the tray icon.
 - NetworkManager (`nmcli`), only to set up a new bulb.
 
@@ -20,7 +22,7 @@ cd yeelight-studio
 ./install.sh
 ```
 
-This builds both programs, puts them in `~/.local/bin`, and adds the app to your launcher.
+This builds both programs, puts them in `~/.local/bin`, and adds the app and its icon to your launcher.
 
 To also start the app when you log in:
 
@@ -32,28 +34,29 @@ To also start the app when you log in:
 
 If your bulb already has "LAN control" switched on, open the app and it finds the light.
 
-If the bulb is new or was reset, the app walks you through three steps:
+If not, the app shows "Set up your light" with three steps:
 
-1. Put the bulb in pairing mode: switch it off and on five times, ending on, until it pulses.
-2. Let the app find it.
-3. Press "Connect light to Wi-Fi".
+1. Find the light. Switch it on at the wall. A new or reset light opens its own network within a minute.
+   If it does not, put it in pairing mode by switching it off and on about five times.
+2. Put it on your Wi-Fi. The app fills in the network this computer uses, if it can. Check it, then press "Connect light to Wi-Fi".
+   Your computer leaves your Wi-Fi for about a minute while it talks to the light.
+3. Connect. The app waits for the light to answer on your Wi-Fi.
 
-The app puts the bulb on the Wi-Fi your computer is using, and switches on LAN control for you.
-This step needs NetworkManager (`nmcli`).
-
-The bulb only works on 2.4 GHz Wi-Fi. If your computer is on a 5 GHz network, connect it to a 2.4 GHz one first.
+The app also switches on LAN control for you. This step needs NetworkManager (`nmcli`).
+The bulb only works on 2.4 GHz Wi-Fi, so give it a 2.4 GHz network.
 
 ## Use the app
 
 Open "Yeelight Studio" from your launcher, or run `yeelight-studio`.
+To try it without a bulb, run `yeelight-studio --demo`.
 
 The window takes on the colour and brightness of the light.
 
 - The large number is the brightness. Drag it, scroll on it, or use the arrow keys.
-- One ribbon sets warmth (white light, 1700 to 6500 K). The other sets colour.
-- The row of dots holds your scenes: six built in (Relax, Reading, Focus, Energize, Movie, Night) and any you save.
+- "Warmth" sets white light, from 1700 to 6500 K. "Colour" sets a colour, or type a hex code in "Hex".
+- The row of dots holds your scenes: six built in (Relax, Reading, Focus, Energize, Movie, Night) and any you save with "Save scene".
 - "Follow daylight" changes the light slowly through the day.
-- "Colour flow" cycles through colours.
+- "Colour flow" cycles through colours, with its own "Transition" and "Intensity".
 
 Keys:
 
@@ -61,11 +64,16 @@ Keys:
 |---|---|
 | Space | Turn the light on or off |
 | Up / Down | Brightness |
-| Left / Right | Warmth |
+| Left / Right | Warmth (colour, when the colour ribbon is selected) |
 | 1 to 9 | Apply a scene |
 
-The tray icon gives you power, brightness and scenes.
-Closing the window keeps the app running in the tray.
+Hold Shift with an arrow key for smaller steps.
+
+The tray icon shows the light's state. Its menu has Open, Turn on or off, Brightness, the built-in scenes and Quit.
+Click the icon to open the window. Middle-click it to turn the light on or off.
+
+Closing the window keeps the app running in the tray; use Quit there to stop it.
+Without a tray, closing the window quits the app.
 
 ## Use the command line
 
@@ -74,9 +82,14 @@ yeelightctl status
 yeelightctl on
 yeelightctl bright 40
 yeelightctl ct 2700
+yeelightctl hex FF9966
+yeelightctl scene Reading
+yeelightctl flow
+yeelightctl stop
 ```
 
 Add `--ip <address>` to skip searching for the bulb, for example `yeelightctl --ip 192.168.0.42 status`.
+Add `--json` to `status`, `scenes` or `discover` for output a script can read.
 Run `yeelightctl --help` to see every command.
 
 ## Uninstall
@@ -85,9 +98,12 @@ Run `yeelightctl --help` to see every command.
 ./install.sh --uninstall
 ```
 
+Your settings and saved scenes stay in place.
+
 ## Good to know
 
-- Settings live in `~/.config/yeelight/`: the bulb's address, the Wi-Fi it joined, your room name and your saved scenes.
+- The bulb accepts only a few connections at once. If the app or a command says the light did not reply in time, close other apps controlling it and try again in a few seconds.
+- Settings live in `~/.config/yeelight/`: the bulb's address, the Wi-Fi it joined, your room name, your saved scenes and your colour flow settings.
 - The code is in three crates: `crates/yeelight-core` (protocol, discovery, setup, scenes), `crates/yeelightctl` (command line) and `crates/yeelight-studio` (app and tray). Run the tests with `cargo test --workspace`.
 - This is an unofficial project. It is not affiliated with Yeelight or Xiaomi.
 
