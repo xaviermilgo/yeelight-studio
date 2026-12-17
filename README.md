@@ -3,7 +3,9 @@
 A small desktop app, tray icon and command-line tool for controlling a Yeelight colour bulb from Linux.
 Everything stays on your own network. You do not need a cloud account or the phone app.
 
-![The Yeelight Studio window, tinted warm and dim to match the light](docs/screenshots/on-warm-dim.png)
+<img src="docs/screenshots/on-warm-dim.png" width="320" alt="The Yeelight Studio window at 12 percent and 2700 K: the whole window is tinted warm brown to match the light, with the Warmth and Colour ribbons, Follow daylight and Colour flow switches, and the scene dots along the bottom">
+
+<img src="docs/screenshots/on-color-red.png" width="200" alt="The window turned red, showing the light set to #FF0000 at 100 percent"> <img src="docs/screenshots/off.png" width="200" alt="The window in dark blue with a large Off, when the light is switched off"> <img src="docs/screenshots/setup-wifi-step.png" width="200" alt="The Set up your light screen: step 1 Find the light is done, step 2 Put it on your Wi-Fi shows the network name, a hidden password and the Connect light to Wi-Fi button">
 
 ## What you need
 
