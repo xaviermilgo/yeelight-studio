@@ -10,10 +10,14 @@ use crate::app::Studio;
 use crate::model::Rhythm;
 use crate::theme;
 
-const TOGGLES: f32 = 30.0;
+pub const TOGGLES: f32 = 30.0;
 const NOTE: f32 = 22.0;
 const OPTION_ROW: f32 = 30.0;
 const OPTIONS: f32 = OPTION_ROW * 2.0 + 48.0;
+/// The most that can appear below the toggles (a note and the flow
+/// options, or a note and the horizon under the shelf). The layout keeps
+/// this free so the rest of the window holds still.
+pub const EXTENSION: f32 = NOTE + if OPTIONS > HORIZON { OPTIONS } else { HORIZON };
 
 /// Height the rhythm block needs.
 pub fn height(studio: &Studio) -> f32 {
@@ -50,16 +54,33 @@ pub fn rhythm(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
         + controls::toggle_width(&row_ui, "Colour flow");
     row_ui.add_space(((row.width() - pair_width) / 2.0).max(0.0));
     row_ui.spacing_mut().item_spacing.x = gap;
-    if controls::toggle(&mut row_ui, look, studio.rhythm.daylight(), "Follow daylight").clicked() {
+    if controls::toggle(
+        &mut row_ui,
+        look,
+        studio.rhythm.daylight(),
+        "Follow daylight",
+    )
+    .clicked()
+    {
         studio.toggle_daylight();
     }
-    if controls::toggle(&mut row_ui, look, studio.rhythm.flow_chosen(), "Colour flow").clicked() {
+    if controls::toggle(
+        &mut row_ui,
+        look,
+        studio.rhythm.flow_chosen(),
+        "Colour flow",
+    )
+    .clicked()
+    {
         studio.toggle_flow();
     }
     ui.allocate_space(vec2(rect.width(), TOGGLES));
 
     if let Some(note) = &studio.note {
-        let r = Rect::from_min_size(pos2(rect.left(), ui.cursor().top()), vec2(rect.width(), NOTE));
+        let r = Rect::from_min_size(
+            pos2(rect.left(), ui.cursor().top()),
+            vec2(rect.width(), NOTE),
+        );
         controls::paint_text(
             ui,
             r.center(),
@@ -108,12 +129,30 @@ fn flow_options(ui: &mut Ui, look: &Look, studio: &mut Studio, width: f32) {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let (r, _) = ui.allocate_exact_size(vec2(label_w, OPTION_ROW), egui::Sense::hover());
-                controls::paint_text(ui, r.left_center(), Align2::LEFT_CENTER, label, theme::body(), p.fg);
+                let (r, _) =
+                    ui.allocate_exact_size(vec2(label_w, OPTION_ROW), egui::Sense::hover());
+                controls::paint_text(
+                    ui,
+                    r.left_center(),
+                    Align2::LEFT_CENTER,
+                    label,
+                    theme::body(),
+                    p.fg,
+                );
                 let (response, new) = controls::line_slider(ui, look, id, t, slider_w);
-                let (r, _) = ui.allocate_exact_size(vec2(value_w, OPTION_ROW), egui::Sense::hover());
-                controls::paint_text(ui, r.right_center(), Align2::RIGHT_CENTER, &value_text, theme::body(), p.fg);
-                let last = response.drag_stopped() || response.clicked() || (new.is_some() && !response.dragged());
+                let (r, _) =
+                    ui.allocate_exact_size(vec2(value_w, OPTION_ROW), egui::Sense::hover());
+                controls::paint_text(
+                    ui,
+                    r.right_center(),
+                    Align2::RIGHT_CENTER,
+                    &value_text,
+                    theme::body(),
+                    p.fg,
+                );
+                let last = response.drag_stopped()
+                    || response.clicked()
+                    || (new.is_some() && !response.dragged());
                 if let Some(t) = new {
                     if id == Id::new("flow-speed") {
                         let ms = FLOW_SPEED_MIN_MS as f32 + t * span;
@@ -165,7 +204,10 @@ pub fn horizon(ui: &Ui, look: &Look, rect: Rect, now_minute: f32) {
         let y = band.bottom() - (f32::from(brightness.max(1)) - 1.0) / 99.0 * band.height();
         pos2(x, y)
     };
-    let mut points: Vec<_> = samples.iter().map(|s| point(s.minute, s.brightness)).collect();
+    let mut points: Vec<_> = samples
+        .iter()
+        .map(|s| point(s.minute, s.brightness))
+        .collect();
     // Close the day at midnight so the line reaches the right edge.
     if let Some(first) = samples.first() {
         points.push(point(1440.0, first.brightness));

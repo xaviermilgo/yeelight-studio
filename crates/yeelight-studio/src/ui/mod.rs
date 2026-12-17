@@ -29,7 +29,10 @@ pub fn draw(ui: &mut Ui, look: &Look, studio: &mut Studio, frame: &FieldFrame, m
     let margin = (screen.width() * 0.05).clamp(18.0, 30.0);
     let top_rect = Rect::from_min_max(
         pos2(screen.left() + margin, screen.top() + margin * 0.75),
-        pos2(screen.right() - margin, screen.top() + margin * 0.75 + top::HEIGHT),
+        pos2(
+            screen.right() - margin,
+            screen.top() + margin * 0.75 + top::HEIGHT,
+        ),
     );
     top::top_edge(ui, look, studio, top_rect);
 
@@ -60,7 +63,8 @@ pub fn draw(ui: &mut Ui, look: &Look, studio: &mut Studio, frame: &FieldFrame, m
     let shelf_rect = column(shelf_top, shelf_top + shelf_h);
     // The shelf may use the full window width when the window is wide, so
     // more scenes show before it scrolls.
-    let shelf_rect = shelf_rect.with_min_x(shelf_rect.left().min(screen.left() + margin))
+    let shelf_rect = shelf_rect
+        .with_min_x(shelf_rect.left().min(screen.left() + margin))
         .with_max_x(shelf_rect.right().max(screen.right() - margin));
     let shelf_rect = if studio.naming.is_some() {
         column(shelf_top, shelf_top + shelf_h)
@@ -68,8 +72,13 @@ pub fn draw(ui: &mut Ui, look: &Look, studio: &mut Studio, frame: &FieldFrame, m
         centred_row(shelf_rect, studio)
     };
 
+    // Everything down to the toggles is laid out the same in every state,
+    // so the numeral never moves at a given window size. The space below
+    // the toggles is kept free for the tallest thing that can appear
+    // there: the flow options, or the horizon pushing the shelf up.
     let middle_top = top_rect.bottom() + 8.0;
-    let middle_bottom = shelf_top - 14.0;
+    let shelf_floor = screen.bottom() - margin * 0.6 - shelf_h;
+    let middle_bottom = shelf_floor - 14.0 - rhythm::EXTENSION;
     let middle_h = middle_bottom - middle_top;
 
     const DESC: f32 = 26.0;
@@ -77,11 +86,15 @@ pub fn draw(ui: &mut Ui, look: &Look, studio: &mut Studio, frame: &FieldFrame, m
     const GAP_B: f32 = 16.0;
     let ribbons_h = light::RIBBON_ROW * 2.0;
     let rhythm_h = rhythm::height(studio);
-    let fixed = DESC + GAP_A + ribbons_h + GAP_B + rhythm_h;
+    let fixed = DESC + GAP_A + ribbons_h + GAP_B + rhythm::TOGGLES;
     let want = screen.height() / 3.0;
-    let digits_h = want.min(middle_h - fixed - 24.0).max(56.0);
+    let digits_h = want.min(middle_h - fixed - 12.0).max(56.0);
+    // Never wider than the window: "100" plus its percent sign must fit.
+    let per_point = light::usual_width_per_point(ui);
+    let by_width = (screen.width() - 2.0 * margin) / per_point;
+    let size = (digits_h / light::DIGIT_HEIGHT).min(by_width);
     // Quantise so resizing doesn't fill the font atlas with every size.
-    let size = ((digits_h / light::DIGIT_HEIGHT) / 4.0).floor() * 4.0;
+    let size = (size / 4.0).floor() * 4.0;
     let digits_h = size * light::DIGIT_HEIGHT;
     let block = digits_h + fixed;
     // A little above the middle of the space.
@@ -89,7 +102,10 @@ pub fn draw(ui: &mut Ui, look: &Look, studio: &mut Studio, frame: &FieldFrame, m
 
     let numeral_rect = column(start, start + digits_h);
     light::numeral(ui, look, studio, numeral_rect, size);
-    let desc_rect = column(numeral_rect.bottom() + 14.0, numeral_rect.bottom() + DESC + 14.0);
+    let desc_rect = column(
+        numeral_rect.bottom() + 14.0,
+        numeral_rect.bottom() + DESC + 14.0,
+    );
     light::description(ui, look, studio, desc_rect);
     let ribbons_rect = column(
         desc_rect.bottom() + GAP_A - 14.0,
@@ -114,7 +130,7 @@ fn centred_row(rect: Rect, studio: &Studio) -> Rect {
         + studio.prefs.scenes.len()
         + usize::from(studio.removed.is_some())
         + 1;
-    let natural = count as f32 * shelf::SLOT.x;
+    let natural = (count - 1) as f32 * shelf::SLOT.x + shelf::ADD_SLOT_WIDTH;
     if natural >= rect.width() {
         return rect;
     }
@@ -163,8 +179,8 @@ pub fn take_shortcuts(ctx: &Context, raw: &mut RawInput) -> Vec<Shortcut> {
     let focused = ctx.memory(|m| m.focused());
     let ours = [light::numeral_id(), light::warmth_id(), light::hue_id()];
     let space_ok = focused.is_none_or(|id| ours.contains(&id));
-    let slider = focused
-        .is_some_and(|id| id == Id::new("flow-speed") || id == Id::new("flow-intensity"));
+    let slider =
+        focused.is_some_and(|id| id == Id::new("flow-speed") || id == Id::new("flow-intensity"));
     let hue = focused == Some(light::hue_id());
 
     let mut out = Vec::new();
@@ -216,8 +232,7 @@ pub fn take_shortcuts(ctx: &Context, raw: &mut RawInput) -> Vec<Shortcut> {
     if took_space || took_digit.is_some() {
         raw.events.retain(|e| match e {
             Event::Text(t) => {
-                !(took_space && t == " ")
-                    && !took_digit.is_some_and(|n| *t == n.to_string())
+                !(took_space && t == " ") && !took_digit.is_some_and(|n| *t == n.to_string())
             }
             _ => true,
         });

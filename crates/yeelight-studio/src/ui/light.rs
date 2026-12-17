@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CursorIcon, Id, Mesh, Pos2, Rect, Sense, Stroke,
-    Ui, WidgetInfo, WidgetType,
+    self, pos2, vec2, Align2, Color32, CursorIcon, Id, Mesh, Pos2, Rect, Sense, Stroke, Ui,
+    WidgetInfo, WidgetType,
 };
 use yeelight_core::{ColorMode, Rgb, CT_MAX, CT_MIN};
 
@@ -31,6 +31,33 @@ pub fn hex_id() -> Id {
     Id::new("hex-field")
 }
 
+fn width_per_point(ui: &Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), theme::numeral(100.0), Color32::WHITE)
+        .size()
+        .x
+        / 100.0
+}
+
+/// Width per point of font size of a two-digit value and its percent sign:
+/// the numeral is sized for this, so it holds still while dragged through
+/// the common range.
+pub fn usual_width_per_point(ui: &Ui) -> f32 {
+    width_per_point(ui, "88") + PCT_SHARE * 2.0
+}
+
+/// The numeral's size for `text`: `size` unless the text would not fit in
+/// `width` ("100" and "Off" may come out a little smaller).
+fn fitted_size(ui: &Ui, text: &str, size: f32, width: f32) -> f32 {
+    let pct = if text == "Off" { 0.0 } else { PCT_SHARE * 2.0 };
+    let per_point = width_per_point(ui, text) + pct;
+    let fit = ((width / per_point) / 4.0).floor() * 4.0;
+    size.min(fit)
+}
+
+/// The percent sign's size as a share of the numeral's.
+const PCT_SHARE: f32 = 0.2;
+
 /// Per-gesture state kept in egui memory.
 #[derive(Clone, Copy, Default)]
 struct Gesture {
@@ -46,6 +73,8 @@ pub fn numeral(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect, size: 
     } else {
         "Off".to_owned()
     };
+    let full = size;
+    let size = fitted_size(ui, &text, size, ui.ctx().content_rect().width() - 48.0);
     let galley = ui
         .painter()
         .layout_no_wrap(text.clone(), theme::numeral(size), p.fg);
@@ -53,17 +82,19 @@ pub fn numeral(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect, size: 
         pos2(rect.center().x - galley.size().x / 2.0, rect.top()),
         vec2(galley.size().x, size * DIGIT_HEIGHT),
     );
+    // A smaller "100" or "Off" sits on the same baseline.
+    let digits = digits.translate(vec2(0.0, (full - size) * DIGIT_HEIGHT));
     ui.painter().galley(
-        pos2(digits.left(), rect.top() - size * DIGIT_TOP),
+        pos2(digits.left(), digits.top() - size * DIGIT_TOP),
         galley,
         p.fg,
     );
     if on {
         // The percent sign hangs off the top right, small and light.
-        let pct_font = theme::light(theme::TITLE * (size / 160.0).clamp(1.0, 2.2));
+        let pct_font = theme::light((size * PCT_SHARE).max(theme::TITLE));
         controls::paint_text(
             ui,
-            pos2(digits.right() + size * 0.04, digits.top() - 2.0),
+            pos2(digits.right() + size * 0.03, digits.top() - size * 0.03),
             Align2::LEFT_TOP,
             "%",
             pct_font,
@@ -73,7 +104,10 @@ pub fn numeral(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect, size: 
 
     let hit = Rect::from_center_size(
         digits.center(),
-        vec2(rect.width().min(digits.width() + size * 0.8), rect.height() + 24.0),
+        vec2(
+            rect.width().min(digits.width() + size * 0.8),
+            rect.height() + 24.0,
+        ),
     );
     let response = ui.interact(hit, numeral_id(), Sense::click_and_drag());
     let label = if on {
@@ -135,7 +169,14 @@ pub fn numeral(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect, size: 
 
 /// The plain-words line under the numeral.
 pub fn description(ui: &mut Ui, look: &Look, studio: &Studio, rect: Rect) {
-    let text = crate::model::describe(&studio.light);
+    let text = if studio.light.flowing && studio.flow.is_some() {
+        format!(
+            "Colour flow, {:.1} s per colour",
+            studio.prefs.speed as f32 / 1000.0
+        )
+    } else {
+        crate::model::describe(&studio.light)
+    };
     if text.is_empty() {
         return;
     }
@@ -181,7 +222,8 @@ pub const RIBBON_ROW: f32 = 46.0;
 /// Both ribbons and the hex field, stacked in `rect`.
 pub fn ribbons(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
     let white = studio.light.color_mode == ColorMode::Temperature;
-    let on = studio.light.is_on();
+    // While a flow runs neither ribbon is in charge.
+    let on = studio.light.is_on() && !studio.light.flowing;
 
     let warm_rect = Rect::from_min_size(rect.min, vec2(rect.width(), RIBBON_ROW));
     let t = kelvin_t(studio.light.ct);
@@ -273,7 +315,10 @@ fn ribbon(
     let shown = out.map_or(t, |(t, _)| t);
 
     paint_band(ui, band_rect, band, if active { 1.0 } else { 0.4 });
-    let handle = pos2(band_rect.left() + shown * band_rect.width(), band_rect.center().y);
+    let handle = pos2(
+        band_rect.left() + shown * band_rect.width(),
+        band_rect.center().y,
+    );
     let painter = ui.painter();
     if active {
         painter.circle_filled(handle, 10.0, p.fg);
@@ -281,7 +326,7 @@ fn ribbon(
     } else {
         painter.circle_stroke(handle, 6.0, Stroke::new(1.5, p.faint(0.7)));
     }
-    look.ring_if(ui, &response, hit, 10.0);
+    look.ring_if(ui, &response, band_rect.expand2(vec2(10.0, 6.0)), 10.0);
     out
 }
 
@@ -325,16 +370,20 @@ fn hex_field(ui: &mut Ui, look: &Look, studio: &mut Studio, row: Rect) {
     let p = look.p;
     let colour_mode = studio.light.color_mode != ColorMode::Temperature && studio.light.is_on();
     let width = 74.0;
-    let field_rect = Rect::from_min_size(pos2(row.right() - width, row.top() - 3.0), vec2(width, 22.0));
+    let field_rect = Rect::from_min_size(
+        pos2(row.right() - width, row.top() - 3.0),
+        vec2(width, 22.0),
+    );
 
     let editing = studio.hex_edit.is_some();
-    let mut buffer = studio.hex_edit.clone().unwrap_or_else(|| {
-        if colour_mode {
-            studio.light.rgb.to_hex()
-        } else {
-            String::new()
-        }
-    });
+    // At rest the field only says "Hex": the line under the numeral
+    // already shows the value. It fills in once you start editing.
+    let current = if colour_mode {
+        studio.light.rgb.to_hex()
+    } else {
+        String::new()
+    };
+    let mut buffer = studio.hex_edit.clone().unwrap_or_default();
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(field_rect)
@@ -352,6 +401,7 @@ fn hex_field(ui: &mut Ui, look: &Look, studio: &mut Studio, row: Rect) {
     );
     let response = output.response;
     if response.gained_focus() || (response.has_focus() && !editing) {
+        buffer = current;
         studio.hex_edit = Some(buffer.clone());
     } else if response.changed() {
         studio.hex_edit = Some(buffer.clone());
