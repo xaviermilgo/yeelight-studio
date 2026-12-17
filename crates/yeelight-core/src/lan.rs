@@ -14,6 +14,7 @@
 //! * Writes use the `"smooth"` effect with [`LanBulb::transition_ms`]
 //!   (default [`DEFAULT_TRANSITION_MS`]); `0` means `"sudden"`.
 //! * On an I/O failure, reconnect once and retry the command once.
+//! * A reply that is late by [`NUDGE_AFTER`] is prompted with [`NUDGE`].
 //! * `state()` fails fast for an unreachable bulb instead of waiting out the
 //!   socket timeout: with no open connection it first runs
 //!   [`crate::discovery::probe`] with [`STATE_PROBE_TIMEOUT`]; with an open
@@ -51,6 +52,19 @@ pub const IO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Reachability probe run before each `state()` read.
 pub const STATE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long to wait for a reply before sending [`NUDGE`]. A healthy bulb
+/// answers within about 100 ms.
+const NUDGE_AFTER: Duration = Duration::from_millis(500);
+
+/// An empty line, sent once when a reply is late. The bulb can get into a
+/// state (seen to last for over an hour) where it holds back its answer
+/// to the first request on every new connection until something else
+/// arrives on that connection; later requests on the same connection are
+/// answered at once. Any line releases it. The bulb answers the empty line
+/// itself with `{"id":0,"error":{..."invalid command"}}`, which is skipped
+/// like any reply to another request.
+const NUDGE: &[u8] = b"\r\n";
+
 /// Properties read by `state()`, in the order [`state_from_props`] expects.
 const STATE_PROPS: [&str; 9] = [
     "power",
@@ -80,6 +94,9 @@ pub struct LanBulb {
     /// What we last learnt about the bulb, from replies and `props`
     /// notifications on the current connection. Reset on reconnect.
     known: Known,
+    /// Reply deadline for [`LanBulb::call`]: [`IO_TIMEOUT`], shortened in
+    /// tests.
+    reply_timeout: Duration,
 }
 
 /// Cached bulb facts used to avoid redundant commands. Only trusted while
@@ -139,6 +156,7 @@ impl LanBulb {
             conn: None,
             next_id: 1,
             known: Known::NOTHING,
+            reply_timeout: IO_TIMEOUT,
         };
         bulb.ensure_conn()?;
         Ok(bulb)
@@ -213,13 +231,15 @@ impl LanBulb {
     // -- requests -----------------------------------------------------------
 
     /// Send one command and wait for its reply, reconnecting and retrying
-    /// once if the first attempt fails with an I/O error.
+    /// once if the first attempt fails with an I/O error. Safe to repeat:
+    /// every request this client sends is idempotent (reads, absolute
+    /// setters, `start_cf`, `stop_cf`; never the bulb's own `toggle`).
     fn call(&mut self, method: &str, params: &[Value]) -> Result<Vec<Value>> {
-        match self.call_once(method, params, IO_TIMEOUT) {
+        match self.call_once(method, params, self.reply_timeout) {
             Err(Error::Io(e)) => {
                 log::info!("{method} to {} failed ({e}); reconnecting", self.addr);
                 self.drop_conn();
-                let retry = self.call_once(method, params, IO_TIMEOUT);
+                let retry = self.call_once(method, params, self.reply_timeout);
                 if matches!(retry, Err(Error::Io(_))) {
                     self.drop_conn();
                 }
@@ -243,9 +263,23 @@ impl LanBulb {
 
         let conn = self.ensure_conn()?;
         conn.send(request.as_bytes())?;
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let mut nudge_at = Some(start + NUDGE_AFTER).filter(|&at| at < deadline);
         loop {
-            let line = self.conn.as_mut().expect("connected").read_line(deadline)?;
+            let conn = self.conn.as_mut().expect("connected");
+            let line = match nudge_at {
+                Some(at) => match conn.read_line(at) {
+                    Err(e) if is_timeout(&e) => {
+                        log::debug!("no reply to {method} yet; nudging the bulb");
+                        nudge_at = None;
+                        conn.send(NUDGE)?;
+                        continue;
+                    }
+                    other => other?,
+                },
+                None => conn.read_line(deadline)?,
+            };
             match parse_message(&line) {
                 Some(Incoming::Reply { id: got, outcome }) if got == id => return outcome,
                 Some(Incoming::Reply { id: got, .. }) => {
@@ -423,6 +457,14 @@ impl LightBackend for LanBulb {
         self.known.flowing = Some(false);
         Ok(())
     }
+}
+
+/// A read that ran out of time: `WouldBlock` on Linux, `TimedOut` elsewhere.
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 /// The bulb's answer when a connection exceeds its command quota; retrying
@@ -846,6 +888,8 @@ mod tests {
     struct FakeBulb {
         addr: SocketAddrV4,
         log: Log,
+        /// Empty lines received (see [`NUDGE`]).
+        nudges: Arc<Mutex<usize>>,
     }
 
     impl FakeBulb {
@@ -855,10 +899,13 @@ mod tests {
             let log: Log = Arc::default();
             let script = Arc::new(Mutex::new(script));
             let accept_log = Arc::clone(&log);
+            let nudges: Arc<Mutex<usize>> = Arc::default();
+            let accept_nudges = Arc::clone(&nudges);
             thread::spawn(move || {
                 for (index, stream) in listener.incoming().enumerate() {
                     let Ok(stream) = stream else { return };
                     let (log, script) = (Arc::clone(&accept_log), Arc::clone(&script));
+                    let nudges = Arc::clone(&accept_nudges);
                     thread::spawn(move || {
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
                         let mut writer = stream;
@@ -869,6 +916,10 @@ mod tests {
                                 return;
                             }
                             assert!(line.ends_with("\r\n"), "request not CRLF-terminated");
+                            if line.trim().is_empty() {
+                                *nudges.lock().unwrap() += 1;
+                                continue;
+                            }
                             let request: Value = serde_json::from_str(line.trim()).unwrap();
                             log.lock().unwrap().push((index, request.clone()));
                             let reply = (script.lock().unwrap())(&request);
@@ -896,6 +947,7 @@ mod tests {
             FakeBulb {
                 addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
                 log,
+                nudges,
             }
         }
 
@@ -1034,6 +1086,112 @@ mod tests {
         let mut bulb = fake.connect();
         assert!(matches!(bulb.set_power(true), Err(Error::Io(_))));
         assert_eq!(fake.methods(), ["set_power", "set_power"]);
+    }
+
+    #[test]
+    fn a_silent_bulb_is_nudged_once_then_given_up_on() {
+        let fake = FakeBulb::start(|_| Reply::Lines(vec![]));
+        let mut bulb = fake.connect();
+        bulb.reply_timeout = NUDGE_AFTER * 2;
+        let start = Instant::now();
+        match bulb.set_power(true) {
+            Err(Error::Io(e)) => assert!(is_timeout(&e), "{e:?}"),
+            other => panic!("{other:?}"),
+        }
+        let took = start.elapsed();
+        assert_eq!(fake.methods(), ["set_power", "set_power"]);
+        assert_eq!(fake.connections_used(), [0, 1]);
+        // One nudge per connection, then the full deadline on each.
+        assert_eq!(*fake.nudges.lock().unwrap(), 2);
+        assert!(
+            took >= NUDGE_AFTER * 4 && took < NUDGE_AFTER * 6,
+            "{took:?}"
+        );
+    }
+
+    /// A bulb in the lagging state seen on real hardware: on each
+    /// connection the first request is answered only once another line
+    /// arrives (answering an empty line with an `id` 0 error first); later
+    /// requests are answered at once. Returns the address and a count of
+    /// empty lines received.
+    fn lagging_bulb() -> (SocketAddrV4, Arc<Mutex<usize>>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+        let nudges: Arc<Mutex<usize>> = Arc::default();
+        let counter = Arc::clone(&nudges);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let counter = Arc::clone(&counter);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    let mut held: Option<String> = None;
+                    let mut first = true;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut out = String::new();
+                        if line.trim().is_empty() {
+                            *counter.lock().unwrap() += 1;
+                            out.push_str(
+                                r#"{"id":0, "error":{"code":-1, "message":"invalid command"}}"#,
+                            );
+                            out.push_str("\r\n");
+                        } else {
+                            let req: Value = serde_json::from_str(line.trim()).unwrap();
+                            let reply = match method(&req) {
+                                "get_prop" => get_prop_reply(&req, "on"),
+                                _ => ok(&req),
+                            };
+                            if std::mem::take(&mut first) {
+                                held = Some(reply);
+                                continue;
+                            }
+                            out.push_str(&reply);
+                            out.push_str("\r\n");
+                        }
+                        if let Some(reply) = held.take() {
+                            out.push_str(&reply);
+                            out.push_str("\r\n");
+                        }
+                        let _ = writer.write_all(out.as_bytes());
+                    }
+                });
+            }
+        });
+        (addr, nudges)
+    }
+
+    #[test]
+    fn a_held_back_first_reply_is_released_by_a_nudge() {
+        let (addr, nudges) = lagging_bulb();
+        let mut bulb = LanBulb::open(addr, BulbInfo::unnamed(Ipv4Addr::LOCALHOST)).unwrap();
+        let start = Instant::now();
+        bulb.set_power(true).unwrap();
+        let took = start.elapsed();
+        assert!(took >= NUDGE_AFTER && took < IO_TIMEOUT, "{took:?}");
+        assert_eq!(*nudges.lock().unwrap(), 1);
+
+        // Later requests on the same connection need no nudge.
+        let start = Instant::now();
+        assert!(bulb.state().unwrap().is_on());
+        bulb.set_brightness(5).unwrap();
+        assert!(start.elapsed() < NUDGE_AFTER, "{:?}", start.elapsed());
+        assert_eq!(*nudges.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_prompt_bulb_is_never_nudged() {
+        let fake = FakeBulb::simple("on");
+        let mut bulb = fake.connect();
+        bulb.state().unwrap();
+        bulb.set_brightness(30).unwrap();
+        assert_eq!(fake.methods(), ["get_prop", "set_bright"]);
+        assert_eq!(*fake.nudges.lock().unwrap(), 0);
     }
 
     #[test]
@@ -1255,6 +1413,7 @@ mod tests {
             conn: None,
             next_id: 1,
             known: Known::NOTHING,
+            reply_timeout: IO_TIMEOUT,
         };
         let start = Instant::now();
         assert!(matches!(bulb.state(), Err(Error::Unreachable(_))));
