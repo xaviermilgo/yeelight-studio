@@ -7,7 +7,7 @@
 //! tray carry on, and a new window is made for it on `ShowWindow`.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -59,6 +59,11 @@ pub struct Note {
 pub struct Studio {
     pub worker: WorkerHandle,
     pub tray: Option<TrayHandle>,
+    /// Requests from later launches of the app (see `instance.rs`), acted on
+    /// exactly like tray clicks.
+    pub remote: Option<Receiver<TrayEvent>>,
+    /// Flip the light once, as soon as it is connected (`--toggle`).
+    pub toggle_on_connect: bool,
     pub prefs: Preferences,
     /// Save preferences to disk (off in demo and screenshot modes).
     pub persist: bool,
@@ -101,6 +106,8 @@ pub struct Studio {
     pub hex_invalid: bool,
     pub quit: bool,
     pub window_size: Option<egui::Vec2>,
+    /// Whether the window had focus last frame; `None` before its first.
+    had_focus: Option<bool>,
     tray_shown: Option<LightState>,
 
     /// Screenshots pin the flow's phase so the image is repeatable.
@@ -120,6 +127,8 @@ impl Studio {
         Self {
             worker,
             tray,
+            remote: None,
+            toggle_on_connect: false,
             prefs,
             persist,
             light: LightState::unknown(),
@@ -152,6 +161,7 @@ impl Studio {
             hex_invalid: false,
             quit: false,
             window_size: None,
+            had_focus: None,
             tray_shown: None,
             pinned_flow_phase: None,
             clock: None,
@@ -482,6 +492,23 @@ impl Studio {
         });
     }
 
+    /// The user has turned to the window: if the light is gone, look for it
+    /// now. The worker limits how often, and its own retries are unaffected.
+    pub fn look_now(&mut self) {
+        if !self.connected() {
+            self.worker.send(Command::LookNow);
+        }
+    }
+
+    /// Called every frame: a new window, or one gaining focus, looks for a
+    /// missing light.
+    pub fn note_focus(&mut self, focused: bool) {
+        let before = self.had_focus.replace(focused);
+        if before.is_none() || (focused && before == Some(false)) {
+            self.look_now();
+        }
+    }
+
     pub fn connect_again(&mut self) {
         self.worker.send(Command::Connect);
     }
@@ -563,6 +590,9 @@ impl Studio {
                 self.conn = Conn::Connected(info);
                 self.light = state.clone();
                 self.take_report(&state, done);
+                if std::mem::take(&mut self.toggle_on_connect) {
+                    self.toggle_power();
+                }
             }
             Event::Setup(stage) => {
                 if let Stage::NeedsWifi {
@@ -592,6 +622,11 @@ impl Studio {
                 if self.connected() {
                     self.rhythm = Rhythm::Still;
                     self.flow = None;
+                }
+                // The light was not simply there: by the time setup is through,
+                // flipping it would come as a surprise.
+                if !matches!(stage, Stage::Searching | Stage::Connecting) {
+                    self.toggle_on_connect = false;
                 }
                 self.details_open = false;
                 self.conn = Conn::Setup(stage);
@@ -645,24 +680,24 @@ impl Studio {
         self.field_target = Some((target, on));
     }
 
-    /// Forget the field's motion (a new window starts settled).
-    pub fn reset_field(&mut self) {
+    /// Forget what belonged to the last window: the field's motion (a new
+    /// window starts settled) and its focus.
+    pub fn window_opening(&mut self) {
         self.field_target = None;
+        self.had_focus = None;
     }
 
     // -----------------------------------------------------------------------
     // Tray
     // -----------------------------------------------------------------------
 
-    /// Act on tray clicks. Returns `ShowWindow`/`Quit` requests for the
-    /// caller, which knows whether a window exists.
+    /// Act on tray clicks and on requests from later launches. Returns
+    /// `ShowWindow`/`Quit` requests for the caller, which knows whether a
+    /// window exists.
     pub fn drain_tray(&mut self) -> Vec<TrayEvent> {
-        let Some(tray) = &self.tray else {
-            return Vec::new();
-        };
-        let mut events = Vec::new();
+        let mut events: Vec<TrayEvent> = self.remote.iter().flat_map(Receiver::try_iter).collect();
         let mut gone = false;
-        loop {
+        while let Some(tray) = &self.tray {
             match tray.events().try_recv() {
                 Ok(event) => events.push(event),
                 Err(TryRecvError::Empty) => break,
@@ -736,5 +771,99 @@ impl Studio {
             self.pump(Instant::now());
             self.update_tray();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::{DemoConnector, Scenario};
+    use crate::worker::{self, Waker};
+    use std::sync::mpsc;
+
+    /// A studio with no tray and no window, on the in-memory light.
+    fn studio(scenario: Scenario) -> Studio {
+        let connector = DemoConnector::new(scenario, Duration::ZERO);
+        let worker = worker::spawn(Box::new(connector), Waker::default());
+        Studio::new(worker, None, Preferences::default(), false, true)
+    }
+
+    fn pump_until(studio: &mut Studio, what: &str, done: impl Fn(&Studio) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(studio) {
+            assert!(Instant::now() < deadline, "timed out waiting: {what}");
+            studio.pump(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn requests_from_other_launches_work_without_a_tray() {
+        let mut studio = studio(Scenario::Connected);
+        let (tx, rx) = mpsc::channel();
+        studio.remote = Some(rx);
+        pump_until(&mut studio, "connection", Studio::connected);
+        let was_on = studio.light.is_on();
+
+        for event in [
+            TrayEvent::TogglePower,
+            TrayEvent::ShowWindow,
+            TrayEvent::Quit,
+        ] {
+            tx.send(event).unwrap();
+        }
+        assert_eq!(
+            studio.drain_tray(),
+            vec![TrayEvent::ShowWindow, TrayEvent::Quit]
+        );
+        assert_eq!(studio.light.is_on(), !was_on);
+    }
+
+    #[test]
+    fn toggle_on_connect_flips_the_light_once() {
+        let mut plain = studio(Scenario::Connected);
+        pump_until(&mut plain, "connection", Studio::connected);
+
+        let mut toggled = studio(Scenario::Connected);
+        toggled.toggle_on_connect = true;
+        pump_until(&mut toggled, "connection", Studio::connected);
+        assert_eq!(toggled.light.is_on(), !plain.light.is_on());
+        assert!(!toggled.toggle_on_connect);
+    }
+
+    #[test]
+    fn toggle_on_connect_is_dropped_when_setup_is_needed() {
+        let mut studio = studio(Scenario::Setup);
+        studio.toggle_on_connect = true;
+        pump_until(&mut studio, "setup", |s| {
+            matches!(s.conn, Conn::Setup(Stage::NeedsWifi { .. }))
+        });
+        assert!(!studio.toggle_on_connect);
+    }
+
+    /// Requests to look for the light sent to the worker while `f` runs.
+    fn looks(studio: &mut Studio, f: impl FnOnce(&mut Studio)) -> u64 {
+        let before = studio.worker.send(Command::LookNow);
+        f(studio);
+        studio.worker.send(Command::LookNow) - before - 1
+    }
+
+    #[test]
+    fn turning_to_the_window_looks_for_a_missing_light() {
+        let mut studio = studio(Scenario::Setup);
+        assert_eq!(looks(&mut studio, |s| s.note_focus(false)), 1, "new window");
+        assert_eq!(looks(&mut studio, |s| s.note_focus(false)), 0);
+        assert_eq!(looks(&mut studio, |s| s.note_focus(true)), 1, "focus");
+        assert_eq!(looks(&mut studio, |s| s.note_focus(true)), 0, "repaint");
+        assert_eq!(looks(&mut studio, |s| s.note_focus(false)), 0, "blur");
+        studio.window_opening();
+        assert_eq!(looks(&mut studio, |s| s.note_focus(true)), 1, "reopened");
+    }
+
+    #[test]
+    fn focus_leaves_a_connected_light_alone() {
+        let mut studio = studio(Scenario::Connected);
+        pump_until(&mut studio, "connection", Studio::connected);
+        assert_eq!(looks(&mut studio, |s| s.note_focus(true)), 0);
     }
 }

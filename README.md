@@ -1,3 +1,5 @@
+<img src="assets/yeelight-studio.svg" width="96" alt="Yeelight Studio logo: a dusk-blue window lit by a warm lamp rising from its lower edge">
+
 # yeelight-studio
 
 A small desktop app, tray icon and command-line tool for controlling a Yeelight colour bulb from Linux.
@@ -23,6 +25,8 @@ cd yeelight-studio
 ```
 
 This builds both programs, puts them in `~/.local/bin`, and adds the app and its icon to your launcher.
+
+If you run the app without `install.sh`, it adds its own menu entry and icon under `~/.local/share` the first time it starts. It leaves an entry that still works alone. Start it with `--no-menu-entry` to skip this.
 
 To also start the app when you log in:
 
@@ -74,6 +78,9 @@ Click the icon to open the window. Middle-click it to turn the light on or off.
 
 Closing the window keeps the app running in the tray; use Quit there to stop it.
 Without a tray, closing the window quits the app.
+
+Only one copy of the app runs at a time: opening it again brings back the window of the one already running.
+`yeelight-studio --toggle` turns the light on or off, starting the app if it is not running, and `yeelight-studio --quit` stops it.
 
 ## Use the command line
 
