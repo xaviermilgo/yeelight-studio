@@ -8,6 +8,8 @@ use eframe::egui::{
     self, pos2, vec2, CursorIcon, Id, Key, Rect, Sense, Shape, Stroke, Ui, WidgetInfo, WidgetType,
 };
 
+use yeelight_core::BulbInfo;
+
 use super::controls::{self, Kind, Look};
 use crate::app::{Conn, Studio};
 use crate::setup::Stage;
@@ -120,9 +122,10 @@ fn room_name(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
         return;
     }
 
-    let galley = ui
-        .painter()
-        .layout_no_wrap(studio.prefs.room.clone(), theme::body(), p.fg);
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(studio.prefs.room.clone(), theme::body(), p.fg);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = ui.painter().layout_job(job);
     let text_rect = Rect::from_min_size(
         pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
         vec2(galley.size().x.min(rect.width()), galley.size().y),
@@ -218,10 +221,13 @@ fn power_button(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
 
 /// Connection details: the light, its address, the log.
 pub fn details(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
-    let p = look.p;
     let Conn::Connected(info) = studio.conn.clone() else {
         return;
     };
+    // The close button holds its place at the bottom; in a short window
+    // everything above it scrolls as one, otherwise only the log does.
+    const CLOSE: f32 = 32.0;
+    let short = rect.height() < 340.0;
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -229,7 +235,42 @@ pub fn details(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
     );
     let ui = &mut child;
     ui.spacing_mut().item_spacing.y = 4.0;
-    controls::text(ui, &info.name, theme::title(), p.fg);
+    if short {
+        let output = egui::ScrollArea::vertical()
+            .id_salt("details")
+            .auto_shrink([false, false])
+            .max_height(rect.height() - CLOSE - 10.0)
+            .show(ui, |ui| {
+                about(ui, look, studio, &info);
+                super::setup::log_lines(ui, look, studio, 60);
+            });
+        controls::fade_scrolled(ui, look, &output);
+        ui.add_space(6.0);
+    } else {
+        about(ui, look, studio, &info);
+        let log_height = rect.bottom() - ui.cursor().top() - 60.0;
+        egui::ScrollArea::vertical()
+            .id_salt("details-log")
+            .max_height(log_height)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.set_width(rect.width());
+                super::setup::log_lines(ui, look, studio, 60);
+            });
+        ui.add_space(14.0);
+    }
+    if controls::button(ui, look, "Close details", Kind::Quiet, true).clicked() {
+        studio.details_open = false;
+    }
+    if ui.input(|i| i.key_pressed(Key::Escape)) {
+        studio.details_open = false;
+    }
+}
+
+/// The light, its address, when it was last heard, and the log's heading.
+fn about(ui: &mut Ui, look: &Look, studio: &Studio, info: &BulbInfo) {
+    let p = look.p;
+    controls::para(ui, &info.name, theme::title(), p.fg);
     ui.add_space(4.0);
     let model = if info.model.is_empty() {
         String::new()
@@ -257,20 +298,4 @@ pub fn details(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
     ui.add_space(20.0);
     controls::text(ui, "What happened so far", theme::body(), p.fg);
     ui.add_space(4.0);
-    let log_height = (rect.bottom() - ui.cursor().top() - 60.0).max(80.0);
-    egui::ScrollArea::vertical()
-        .id_salt("details-log")
-        .max_height(log_height)
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
-            ui.set_width(rect.width());
-            super::setup::log_lines(ui, look, studio, 60);
-        });
-    ui.add_space(14.0);
-    if controls::button(ui, look, "Close details", Kind::Quiet, true).clicked() {
-        studio.details_open = false;
-    }
-    if ui.input(|i| i.key_pressed(Key::Escape)) {
-        studio.details_open = false;
-    }
 }

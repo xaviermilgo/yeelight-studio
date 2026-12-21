@@ -22,7 +22,7 @@ pub fn setup(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
             .max_rect(rect)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    egui::ScrollArea::vertical()
+    let output = egui::ScrollArea::vertical()
         .id_salt("setup")
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
@@ -60,7 +60,9 @@ pub fn setup(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
                 ui.add_space(6.0);
                 log_lines(ui, look, studio, 12);
             }
+            super::follow_focus(ui, look);
         });
+    controls::fade_scrolled(ui, look, &output);
 }
 
 fn step_view(
@@ -148,19 +150,16 @@ fn step_view(
 }
 
 fn wifi_form(ui: &mut Ui, look: &Look, studio: &mut Studio) {
-    let p = look.p;
+    let width = ui.available_width();
     let label_w = 84.0;
-    let field_w = (ui.available_width() - label_w - 8.0).clamp(140.0, 260.0);
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(label_w, 28.0), egui::Sense::hover());
-        controls::paint_text(
-            ui,
-            r.left_center(),
-            Align2::LEFT_CENTER,
-            "Network",
-            theme::body(),
-            p.fg,
-        );
+    // In a narrow window the labels sit above their fields.
+    let beside = width >= 270.0;
+    let field_w = if beside {
+        (width - label_w - 8.0).min(260.0)
+    } else {
+        width
+    };
+    field_row(ui, look, "Network", label_w, beside, |ui| {
         controls::line_edit(
             ui,
             look,
@@ -173,16 +172,7 @@ fn wifi_form(ui: &mut Ui, look: &Look, studio: &mut Studio) {
         );
     });
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(label_w, 28.0), egui::Sense::hover());
-        controls::paint_text(
-            ui,
-            r.left_center(),
-            Align2::LEFT_CENTER,
-            "Password",
-            theme::body(),
-            p.fg,
-        );
+    field_row(ui, look, "Password", label_w, beside, |ui| {
         controls::line_edit(
             ui,
             look,
@@ -205,6 +195,34 @@ fn wifi_form(ui: &mut Ui, look: &Look, studio: &mut Studio) {
     }
 }
 
+/// A label with its field beside it, or above it when there is no room.
+fn field_row(
+    ui: &mut Ui,
+    look: &Look,
+    label: &str,
+    label_w: f32,
+    beside: bool,
+    field: impl FnOnce(&mut Ui),
+) {
+    if !beside {
+        controls::text(ui, label, theme::small(), look.p.fg);
+    }
+    ui.horizontal(|ui| {
+        if beside {
+            let (r, _) = ui.allocate_exact_size(vec2(label_w, 28.0), egui::Sense::hover());
+            controls::paint_text(
+                ui,
+                r.left_center(),
+                Align2::LEFT_CENTER,
+                label,
+                theme::body(),
+                look.p.fg,
+            );
+        }
+        field(ui);
+    });
+}
+
 /// The most recent `max` lines of the log, oldest first.
 pub fn log_lines(ui: &mut Ui, look: &Look, studio: &Studio, max: usize) {
     let p = look.p;
@@ -220,4 +238,10 @@ pub fn log_lines(ui: &mut Ui, look: &Look, studio: &Studio, max: usize) {
 
 /// Space the setup view wants above its content, so it sits a little
 /// below the top edge rather than jammed against it.
-pub const TOP_GAP: f32 = 18.0;
+pub fn top_gap(window_height: f32) -> f32 {
+    if window_height < 480.0 {
+        6.0
+    } else {
+        18.0
+    }
+}

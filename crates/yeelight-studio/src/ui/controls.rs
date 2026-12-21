@@ -123,16 +123,22 @@ pub fn button(ui: &mut Ui, look: &Look, label: &str, kind: Kind, enabled: bool) 
 const TRACK: egui::Vec2 = vec2(30.0, 17.0);
 const TRACK_GAP: f32 = 9.0;
 
-/// Width [`toggle`] takes for `label`.
-pub fn toggle_width(ui: &Ui, label: &str) -> f32 {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), theme::body(), Color32::WHITE);
-    TRACK.x + TRACK_GAP + galley.size().x
+/// Width of one line of `text`.
+pub fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::WHITE)
+        .size()
+        .x
 }
 
-/// A quiet on/off switch with its label.
-pub fn toggle(ui: &mut Ui, look: &Look, on: bool, label: &str) -> Response {
+/// Width [`toggle`] takes for `label`.
+pub fn toggle_width(ui: &Ui, label: &str) -> f32 {
+    TRACK.x + TRACK_GAP + text_width(ui, label, theme::body())
+}
+
+/// A quiet on/off switch with its label. `name` is what it is called in
+/// full, for when the label is shortened.
+pub fn toggle(ui: &mut Ui, look: &Look, on: bool, label: &str, name: &str) -> Response {
     let p = look.p;
     let galley = ui
         .painter()
@@ -144,7 +150,7 @@ pub fn toggle(ui: &mut Ui, look: &Look, on: bool, label: &str) -> Response {
         galley.size().y.max(track.y) + 8.0,
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, label));
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, name));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let track_rect =
@@ -289,4 +295,61 @@ pub fn paint_text(
     color: Color32,
 ) -> Rect {
     ui.painter().text(pos, anchor, text, font, color)
+}
+
+/// An edge of a scrolled view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// A band at one edge of `view` that goes from clear to the field's own
+/// colour, so what scrolls slides out of sight rather than being cut.
+pub fn fade(ui: &Ui, look: &Look, view: Rect, side: Side) {
+    let depth = match side {
+        Side::Left | Side::Right => 36.0,
+        Side::Top | Side::Bottom => 10.0,
+    };
+    // A scroll area paints a little past its view; cover that too.
+    let past = ui.visuals().clip_rect_margin + 1.0;
+    let steps = 6;
+    let mut mesh = egui::Mesh::default();
+    for j in 0..=steps {
+        let along = j as f32 / steps as f32;
+        let y = view.top() + view.height() * along;
+        let x = view.left() + view.width() * along;
+        // `d` points in from the edge.
+        let at = |d: f32| match side {
+            Side::Left => pos2(view.left() + d, y),
+            Side::Right => pos2(view.right() - d, y),
+            Side::Top => pos2(x, view.top() + d),
+            Side::Bottom => pos2(x, view.bottom() - d),
+        };
+        for (pos, alpha) in [(at(depth), 0.0), (at(0.0), 1.0), (at(-past), 1.0)] {
+            mesh.colored_vertex(pos, look.field_at(pos).gamma_multiply(alpha));
+        }
+    }
+    for j in 0..steps as u32 {
+        for a in [j * 3, j * 3 + 1] {
+            mesh.add_triangle(a, a + 1, a + 3);
+            mesh.add_triangle(a + 1, a + 4, a + 3);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+/// Fade the top and bottom of a vertical scroll area where there is more
+/// beyond them.
+pub fn fade_scrolled<R>(ui: &Ui, look: &Look, output: &egui::scroll_area::ScrollAreaOutput<R>) {
+    let offset = output.state.offset.y;
+    let view = output.inner_rect;
+    if offset > 1.0 {
+        fade(ui, look, view, Side::Top);
+    }
+    if output.content_size.y - view.height() - offset > 1.0 {
+        fade(ui, look, view, Side::Bottom);
+    }
 }

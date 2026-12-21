@@ -216,16 +216,17 @@ pub fn kelvin_t(k: u16) -> f32 {
     f32::from(k.clamp(CT_MIN, CT_MAX) - CT_MIN) / f32::from(CT_MAX - CT_MIN)
 }
 
-/// Height of one ribbon row (label and band).
+/// Height of one ribbon row (label and band) when there is room; a short
+/// window sets the two rows a little closer.
 pub const RIBBON_ROW: f32 = 46.0;
 
-/// Both ribbons and the hex field, stacked in `rect`.
+/// Both ribbons and the hex field, sharing `rect`'s height.
 pub fn ribbons(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
     let white = studio.light.color_mode == ColorMode::Temperature;
     // While a flow runs neither ribbon is in charge.
     let on = studio.light.is_on() && !studio.light.flowing;
 
-    let warm_rect = Rect::from_min_size(rect.min, vec2(rect.width(), RIBBON_ROW));
+    let warm_rect = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height() / 2.0));
     let t = kelvin_t(studio.light.ct);
     if let Some((t, last)) = ribbon(
         ui,
@@ -242,7 +243,7 @@ pub fn ribbons(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
         studio.set_ct(kelvin_at(t), last);
     }
 
-    let hue_rect = warm_rect.translate(vec2(0.0, RIBBON_ROW));
+    let hue_rect = warm_rect.translate(vec2(0.0, warm_rect.height()));
     let t = f32::from(studio.last_hue) / 359.0;
     if let Some((t, last)) = ribbon(
         ui,
@@ -427,11 +428,19 @@ fn hex_field(ui: &mut Ui, look: &Look, studio: &mut Studio, row: Rect) {
         studio.hex_edit = Some(buffer);
     }
     if studio.hex_invalid {
+        // Clear of the ribbon's own label on the left.
+        let room = row.width() - width - 12.0 - 60.0;
+        let full = "Use six hex digits, like #FF9966";
+        let text = if controls::text_width(ui, full, theme::small()) <= room {
+            full
+        } else {
+            "Use six hex digits"
+        };
         controls::paint_text(
             ui,
             pos2(row.right() - width - 12.0, row.top() + 2.0),
             Align2::RIGHT_TOP,
-            "Use six hex digits, like #FF9966",
+            text,
             theme::small(),
             p.fg,
         );
