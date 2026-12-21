@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, IconData, RawInput, ViewportBuilder};
+use eframe::egui::{self, vec2, IconData, RawInput, Vec2, ViewportBuilder};
 
 use crate::app::Studio;
 use crate::screenshot::Script;
@@ -19,8 +19,70 @@ use crate::tray::TrayEvent;
 use crate::ui::{self, controls::Look, Shortcut};
 use crate::worker::Waker;
 
-pub const DEFAULT_SIZE: [f32; 2] = [440.0, 700.0];
-pub const MIN_SIZE: [f32; 2] = [380.0, 600.0];
+/// Fits a 1366 x 768 screen with room to spare.
+pub const DEFAULT_SIZE: [f32; 2] = [400.0, 620.0];
+/// The smallest the layout holds together at.
+pub const MIN_SIZE: [f32; 2] = [300.0, 360.0];
+
+/// Most of the monitor a window may take when it opens.
+const MONITOR_SHARE: f32 = 0.9;
+/// Points always left free for a dock or panel and the title bar. The
+/// share alone leaves too little on a small logical screen.
+const MONITOR_RESERVE: f32 = 80.0;
+/// How long to keep looking for the monitor after the window opens.
+const MONITOR_WAIT: Duration = Duration::from_secs(5);
+
+/// `size` capped so that a window of that size, with its title bar, fits on
+/// a monitor of `monitor` points. An unknown monitor changes nothing.
+pub fn fit_to_monitor(size: Vec2, monitor: Option<Vec2>) -> Vec2 {
+    let Some(monitor) = monitor.filter(|m| m.x > 0.0 && m.y > 0.0) else {
+        return size;
+    };
+    let usable = (monitor * MONITOR_SHARE).min(monitor - Vec2::splat(MONITOR_RESERVE));
+    size.min(usable.max(MIN_SIZE.into())).floor()
+}
+
+fn same_size(a: Vec2, b: Vec2) -> bool {
+    (a - b).abs().max_elem() < 1.5
+}
+
+/// Keeps the window on the screen. The monitor is not known until the
+/// window is on it (on Wayland, only after the first frame), and its size
+/// in points changes with the display scale, so the size is checked again
+/// whenever the monitor changes. In between the user's own size stands.
+struct Fit {
+    /// The size to have where there is room for it.
+    wanted: Vec2,
+    /// The size last asked of the window system.
+    asked: Vec2,
+    monitor: Option<Vec2>,
+}
+
+impl Fit {
+    fn new(size: Vec2) -> Self {
+        Self {
+            wanted: size,
+            asked: size,
+            monitor: None,
+        }
+    }
+
+    /// The size to change to, if the window should change.
+    fn update(&mut self, current: Vec2, monitor: Option<Vec2>) -> Option<Vec2> {
+        let monitor = monitor.filter(|m| m.x > 0.0 && m.y > 0.0)?;
+        if self.monitor.is_some_and(|m| same_size(m, monitor)) {
+            return None;
+        }
+        self.monitor = Some(monitor);
+        if !same_size(current, self.asked) {
+            // The user has resized it since.
+            self.wanted = current;
+        }
+        let target = fit_to_monitor(self.wanted, Some(monitor));
+        self.asked = target;
+        (!same_size(target, current)).then_some(target)
+    }
+}
 
 /// Open a window on `studio` and run it until it closes.
 pub fn run(studio: &mut Studio, waker: &Waker, script: Option<&mut Script>) -> eframe::Result {
@@ -37,7 +99,7 @@ pub fn run(studio: &mut Studio, waker: &Waker, script: Option<&mut Script>) -> e
     viewport = if script.is_some() {
         viewport.with_resizable(false)
     } else {
-        viewport.with_min_inner_size(MIN_SIZE)
+        viewport.with_resizable(true).with_min_inner_size(MIN_SIZE)
     };
     let options = eframe::NativeOptions {
         viewport,
@@ -56,6 +118,8 @@ pub fn run(studio: &mut Studio, waker: &Waker, script: Option<&mut Script>) -> e
                 keyboard_nav: false,
                 palette: None,
                 script,
+                fit: Fit::new(size.into()),
+                opened: Instant::now(),
             }))
         }),
     );
@@ -78,6 +142,31 @@ struct WindowApp<'a> {
     keyboard_nav: bool,
     palette: Option<Palette>,
     script: Option<&'a mut Script>,
+    fit: Fit,
+    opened: Instant,
+}
+
+impl WindowApp<'_> {
+    /// Shrink a window that is too large for its monitor, and remember the
+    /// size for the next time the window opens.
+    fn keep_on_screen(&mut self, ctx: &egui::Context) {
+        let (monitor, filled) = ctx.input(|i| {
+            let v = i.viewport();
+            let filled = v.maximized == Some(true) || v.fullscreen == Some(true);
+            (v.monitor_size, filled)
+        });
+        // A maximised window is the window system's to size.
+        if filled || self.script.is_some() {
+            return;
+        }
+        // Not the viewport's inner_rect: Wayland never reports one.
+        let current = ctx.content_rect().size();
+        if let Some(size) = self.fit.update(current, monitor) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        let size = fit_to_monitor(current, monitor) * ctx.zoom_factor();
+        self.studio.window_size = Some(vec2(size.x.round(), size.y.round()));
+    }
 }
 
 impl eframe::App for WindowApp<'_> {
@@ -100,6 +189,7 @@ impl eframe::App for WindowApp<'_> {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
+        self.keep_on_screen(ctx);
         let studio = &mut *self.studio;
 
         for request in studio.drain_tray() {
@@ -159,9 +249,6 @@ impl eframe::App for WindowApp<'_> {
             .show(ctx, |ui_| ui::draw(ui_, &look, studio, &frame, minute));
 
         studio.update_tray();
-        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
-            studio.window_size = Some(rect.size());
-        }
 
         let flowing = studio.flow.is_some() && studio.light.flowing;
         if animating || (flowing && studio.pinned_flow_phase.is_none()) {
@@ -171,6 +258,10 @@ impl eframe::App for WindowApp<'_> {
             if studio.details_open || studio.rhythm.daylight() {
                 next = next.min(Duration::from_secs(1));
             }
+            // Landing on a monitor does not wake the window by itself.
+            if self.fit.monitor.is_none() && self.opened.elapsed() < MONITOR_WAIT {
+                next = next.min(Duration::from_millis(50));
+            }
             ctx.request_repaint_after(next);
         }
     }
@@ -178,6 +269,78 @@ impl eframe::App for WindowApp<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    const LAPTOP: Vec2 = vec2(1920.0, 1080.0);
+
+    #[test]
+    fn a_size_that_fits_is_kept() {
+        let default = Vec2::from(DEFAULT_SIZE);
+        for monitor in [LAPTOP, LAPTOP / 1.25, LAPTOP / 1.5, vec2(1366.0, 768.0)] {
+            assert_eq!(fit_to_monitor(default, Some(monitor)), default);
+        }
+    }
+
+    #[test]
+    fn an_unknown_monitor_changes_nothing() {
+        let size = vec2(3000.0, 2000.0);
+        assert_eq!(fit_to_monitor(size, None), size);
+        assert_eq!(fit_to_monitor(size, Some(Vec2::ZERO)), size);
+    }
+
+    #[test]
+    fn a_large_size_leaves_room_for_bars() {
+        // 200 % on a 1080-line panel: the 80-point reserve decides.
+        let fitted = fit_to_monitor(vec2(440.0, 700.0), Some(LAPTOP / 2.0));
+        assert_eq!(fitted, vec2(440.0, 460.0));
+        // On a large screen the 90 % share decides.
+        let fitted = fit_to_monitor(vec2(5000.0, 5000.0), Some(LAPTOP));
+        assert_eq!(fitted, vec2(1728.0, 972.0));
+    }
+
+    #[test]
+    fn never_capped_below_the_minimum() {
+        let fitted = fit_to_monitor(vec2(400.0, 620.0), Some(vec2(320.0, 240.0)));
+        assert_eq!(fitted, Vec2::from(MIN_SIZE));
+        // Nor is a small window grown.
+        let small = vec2(200.0, 310.0);
+        assert_eq!(fit_to_monitor(small, Some(LAPTOP)), small);
+    }
+
+    #[test]
+    fn corrected_once_the_monitor_is_known() {
+        let mut fit = Fit::new(vec2(400.0, 620.0));
+        let opened = vec2(400.0, 620.0);
+        assert_eq!(fit.update(opened, None), None);
+        let small = Some(LAPTOP / 2.0);
+        assert_eq!(fit.update(opened, small), Some(vec2(400.0, 460.0)));
+        assert_eq!(fit.update(vec2(400.0, 460.0), small), None);
+        // The user may then make it as large as they like.
+        assert_eq!(fit.update(vec2(400.0, 540.0), small), None);
+    }
+
+    #[test]
+    fn a_late_scale_factor_gives_the_size_back() {
+        // Wayland may report a whole-number scale first, then the real one.
+        let mut fit = Fit::new(vec2(400.0, 620.0));
+        let first = fit.update(vec2(400.0, 620.0), Some(LAPTOP / 2.0));
+        assert_eq!(first, Some(vec2(400.0, 460.0)));
+        let then = fit.update(vec2(400.0, 460.0), Some(LAPTOP / 1.5));
+        assert_eq!(then, Some(vec2(400.0, 620.0)));
+    }
+
+    #[test]
+    fn a_new_monitor_keeps_the_users_size() {
+        let mut fit = Fit::new(vec2(400.0, 620.0));
+        assert_eq!(fit.update(vec2(400.0, 620.0), Some(LAPTOP)), None);
+        let resized = vec2(500.0, 900.0);
+        assert_eq!(fit.update(resized, Some(LAPTOP * 2.0)), None);
+        assert_eq!(
+            fit.update(resized, Some(vec2(1366.0, 768.0))),
+            Some(vec2(500.0, 688.0))
+        );
+    }
+
     #[test]
     fn the_embedded_logo_decodes() {
         let icon = super::icon();

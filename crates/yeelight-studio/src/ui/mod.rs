@@ -1,8 +1,9 @@
 //! Drawing the window: the field, and the controls laid out on it by hand.
 //!
-//! Portrait first (about 440 x 700), holding from roughly 380 x 600 up to a
+//! Portrait first (about 400 x 620), holding from 300 x 360 up to a
 //! maximised window: the numeral grows with the window height while the
-//! content column stays at most [`COLUMN_MAX`] wide and centred.
+//! content column stays at most [`COLUMN_MAX`] wide and centred. See
+//! [`Plan`] for what gives way when the window is short.
 
 pub mod controls;
 pub mod light;
@@ -11,7 +12,7 @@ pub mod setup;
 pub mod shelf;
 pub mod top;
 
-use eframe::egui::{pos2, vec2, Context, Event, Id, Key, RawInput, Rect, Ui};
+use eframe::egui::{self, pos2, vec2, Context, Event, Id, Key, RawInput, Rect, Ui, UiBuilder};
 use yeelight_core::chrono::Timelike;
 
 use crate::app::Studio;
@@ -44,7 +45,7 @@ pub fn draw(ui: &mut Ui, look: &Look, studio: &mut Studio, frame: &FieldFrame, m
 
     if !studio.connected() {
         let rect = column(
-            top_rect.bottom() + setup::TOP_GAP,
+            top_rect.bottom() + setup::top_gap(screen.height()),
             screen.bottom() - margin * 0.5,
         );
         setup::setup(ui, look, studio, rect);
@@ -56,71 +57,230 @@ pub fn draw(ui: &mut Ui, look: &Look, studio: &mut Studio, frame: &FieldFrame, m
         return;
     }
 
+    // "88" and its percent sign must fit across the window.
+    let widest = (screen.width() - 2.0 * margin) / light::usual_width_per_point(ui);
+    let plan = Plan::new(screen, top_rect.bottom(), margin, widest);
+
+    let numeral_rect = column(plan.numeral, plan.numeral + plan.size * light::DIGIT_HEIGHT);
+    light::numeral(ui, look, studio, numeral_rect, plan.size);
+    light::description(
+        ui,
+        look,
+        studio,
+        column(plan.description, plan.description + DESC),
+    );
+    let ribbons_rect = column(plan.ribbons, plan.ribbons + 2.0 * plan.ribbon_row);
+    light::ribbons(ui, look, studio, ribbons_rect);
+
     let daylight = studio.rhythm.daylight();
-    let horizon = if daylight { rhythm::HORIZON } else { 0.0 };
-    let shelf_h = shelf::SLOT.y + 14.0;
-    let shelf_top = screen.bottom() - margin * 0.6 - horizon - shelf_h;
-    let shelf_rect = column(shelf_top, shelf_top + shelf_h);
-    // The shelf may use the full window width when the window is wide, so
-    // more scenes show before it scrolls.
-    let shelf_rect = shelf_rect
-        .with_min_x(shelf_rect.left().min(screen.left() + margin))
-        .with_max_x(shelf_rect.right().max(screen.right() - margin));
-    let shelf_rect = if studio.naming.is_some() {
-        column(shelf_top, shelf_top + shelf_h)
-    } else {
-        centred_row(shelf_rect, studio)
+    let rhythm_h = rhythm::height(ui, studio, col_w);
+    let shelf_h = shelf::height(studio, col_w);
+    let shelf_at = |top: f32, studio: &Studio| {
+        if studio.naming.is_some() {
+            return column(top, top + shelf_h);
+        }
+        // The dots may use the full window width when the window is wide,
+        // so more scenes show before they scroll.
+        let row = Rect::from_min_max(
+            pos2(screen.left() + margin, top),
+            pos2(screen.right() - margin, top + shelf_h),
+        );
+        centred_row(row, studio)
+    };
+    let view = |top: f32, bottom: f32| {
+        Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom))
     };
 
-    // Everything down to the toggles is laid out the same in every state,
-    // so the numeral never moves at a given window size. The space below
-    // the toggles is kept free for the tallest thing that can appear
-    // there: the flow options, or the horizon pushing the shelf up.
-    let middle_top = top_rect.bottom() + 8.0;
-    let shelf_floor = screen.bottom() - margin * 0.6 - shelf_h;
-    let middle_bottom = shelf_floor - 14.0 - rhythm::EXTENSION;
-    let middle_h = middle_bottom - middle_top;
+    match plan.lower {
+        Lower::Apart { rhythm, shelf } => {
+            let horizon = if daylight { rhythm::HORIZON } else { 0.0 };
+            let shelf_rect = shelf_at(shelf - horizon, studio);
+            let view = view(rhythm, shelf_rect.top() - 4.0);
+            section(ui, look, view, rhythm_h, |ui, top| {
+                rhythm::rhythm(ui, look, studio, column(top, top + rhythm_h));
+            });
+            shelf::shelf(ui, look, studio, shelf_rect);
+            if daylight {
+                rhythm::horizon(ui, look, screen, rhythm::HORIZON, minute);
+            }
+        }
+        Lower::Together {
+            top,
+            bottom,
+            horizon,
+        } => {
+            let horizon = horizon.filter(|_| daylight);
+            let view = view(top, bottom - horizon.unwrap_or(0.0));
+            let content = shelf_h + rhythm_h;
+            section(ui, look, view, content, |ui, top| {
+                shelf::shelf(ui, look, studio, shelf_at(top, studio));
+                let top = top + shelf_h;
+                rhythm::rhythm(ui, look, studio, column(top, top + rhythm_h));
+            });
+            if let Some(height) = horizon {
+                rhythm::horizon(ui, look, screen, height, minute);
+            }
+        }
+    }
+}
 
-    const DESC: f32 = 26.0;
-    const GAP_A: f32 = 22.0;
-    const GAP_B: f32 = 16.0;
-    let ribbons_h = light::RIBBON_ROW * 2.0;
-    let rhythm_h = rhythm::height(studio);
-    let fixed = DESC + GAP_A + ribbons_h + GAP_B + rhythm::TOGGLES;
-    let want = screen.height() / 3.0;
-    let digits_h = want.min(middle_h - fixed - 12.0).max(56.0);
-    // Never wider than the window: "100" plus its percent sign must fit.
-    let per_point = light::usual_width_per_point(ui);
-    let by_width = (screen.width() - 2.0 * margin) / per_point;
-    let size = (digits_h / light::DIGIT_HEIGHT).min(by_width);
-    // Quantise so resizing doesn't fill the font atlas with every size.
-    let size = (size / 4.0).floor() * 4.0;
-    let digits_h = size * light::DIGIT_HEIGHT;
-    let block = digits_h + fixed;
-    // A little above the middle of the space.
-    let start = middle_top + ((middle_h - block) * 0.42).max(4.0);
+/// Height of the line under the numeral.
+const DESC: f32 = 20.0;
+/// What the lower section of a short window always has room for: the shelf,
+/// the toggles and a note of two lines, or the toggles and the flow options.
+const LOWER_MIN: f32 = {
+    let idle = shelf::SLOT.y + rhythm::NOTE_TWO_LINES;
+    let flow = rhythm::OPTIONS;
+    rhythm::TOGGLES + if idle > flow { idle } else { flow }
+};
 
-    let numeral_rect = column(start, start + digits_h);
-    light::numeral(ui, look, studio, numeral_rect, size);
-    let desc_rect = column(
-        numeral_rect.bottom() + 14.0,
-        numeral_rect.bottom() + DESC + 14.0,
-    );
-    light::description(ui, look, studio, desc_rect);
-    let ribbons_rect = column(
-        desc_rect.bottom() + GAP_A - 14.0,
-        desc_rect.bottom() + GAP_A - 14.0 + ribbons_h,
-    );
-    light::ribbons(ui, look, studio, ribbons_rect);
-    let rhythm_rect = column(
-        ribbons_rect.bottom() + GAP_B,
-        ribbons_rect.bottom() + GAP_B + rhythm_h,
-    );
-    rhythm::rhythm(ui, look, studio, rhythm_rect);
+/// Where the parts below the ribbons go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Lower {
+    /// Room for everything: the toggles and their options under the
+    /// ribbons, the shelf along the bottom edge (tops of each).
+    Apart { rhythm: f32, shelf: f32 },
+    /// A short window: the shelf, then the toggles, then their options in
+    /// one section that scrolls when it has to. The daylight horizon shrinks
+    /// with the window and finally goes.
+    Together {
+        top: f32,
+        bottom: f32,
+        horizon: Option<f32>,
+    },
+}
 
-    shelf::shelf(ui, look, studio, shelf_rect);
-    if daylight {
-        rhythm::horizon(ui, look, screen, minute);
+/// The vertical layout for one window size. It depends on nothing else, so
+/// the numeral and ribbons never move when something opens below them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Plan {
+    /// The numeral's font size.
+    size: f32,
+    /// Tops of the numeral, the line under it, and the ribbons.
+    numeral: f32,
+    description: f32,
+    ribbons: f32,
+    ribbon_row: f32,
+    lower: Lower,
+}
+
+impl Plan {
+    /// Below this digit height the roomy layout gives way to the short one.
+    const MIN_ROOMY_DIGITS: f32 = 100.0;
+
+    /// `top` is where the top edge ends; `widest` the largest numeral that
+    /// fits across the window.
+    fn new(screen: Rect, top: f32, margin: f32, widest: f32) -> Self {
+        // Quantised so resizing doesn't fill the font atlas with every size.
+        let size_for = |digits: f32| {
+            let size = (digits / light::DIGIT_HEIGHT).min(widest);
+            (size / 4.0).floor() * 4.0
+        };
+        let height = screen.height();
+
+        // The space below the toggles is kept free for the tallest thing
+        // that can appear there: the flow options, or the horizon pushing
+        // the shelf up.
+        let middle_top = top + 8.0;
+        let shelf = screen.bottom() - margin * 0.6 - shelf::SLOT.y - 14.0;
+        let middle_h = shelf - 14.0 - rhythm::EXTENSION - middle_top;
+        let under = 14.0 + DESC + 14.0;
+        let row = light::RIBBON_ROW;
+        let fixed = under + 2.0 * row + 16.0 + rhythm::TOGGLES;
+        let room = middle_h - fixed - 12.0;
+        if room >= Self::MIN_ROOMY_DIGITS {
+            let size = size_for(room.min(height / 3.0));
+            let digits = size * light::DIGIT_HEIGHT;
+            // A little above the middle of the space.
+            let numeral = middle_top + ((middle_h - digits - fixed) * 0.42).max(4.0);
+            let ribbons = numeral + digits + under;
+            return Self {
+                size,
+                numeral,
+                description: numeral + digits + 14.0,
+                ribbons,
+                ribbon_row: row,
+                lower: Lower::Apart {
+                    rhythm: ribbons + 2.0 * row + 16.0,
+                    shelf,
+                },
+            };
+        }
+
+        // Short: the gaps close up between 560 and 360 points of height.
+        let ease = ((height - 360.0) / 200.0).clamp(0.0, 1.0);
+        let gap = |tight: f32, loose: f32| tight + (loose - tight) * ease;
+        let middle_top = top + gap(4.0, 10.0);
+        let under = gap(8.0, 14.0) + DESC + gap(4.0, 14.0);
+        let row = gap(42.0, light::RIBBON_ROW);
+        let lower_gap = gap(6.0, 14.0);
+        let bottom = screen.bottom() - gap(6.0, 10.0);
+        let horizon = rhythm::HORIZON * ((height - 360.0) / 120.0).clamp(0.0, 1.0);
+        let lower_h = LOWER_MIN + horizon;
+        let room = bottom - lower_h - lower_gap - 2.0 * row - under - middle_top;
+        let size = size_for(room.min(height * 0.22)).max(24.0);
+        let digits = size * light::DIGIT_HEIGHT;
+        let numeral = middle_top + ((room - digits) * 0.3).max(0.0);
+        let ribbons = numeral + digits + under;
+        Self {
+            size,
+            numeral,
+            description: numeral + digits + gap(8.0, 14.0),
+            ribbons,
+            ribbon_row: row,
+            lower: Lower::Together {
+                top: ribbons + 2.0 * row + lower_gap,
+                bottom,
+                horizon: (horizon >= rhythm::MIN_HORIZON).then_some(horizon),
+            },
+        }
+    }
+}
+
+/// Draw `content` points of controls in `view`, scrolling only when they
+/// don't fit. `add` gets the y of the content's top.
+fn section(ui: &mut Ui, look: &Look, view: Rect, content: f32, add: impl FnOnce(&mut Ui, f32)) {
+    // Start from the top each time it begins to overflow.
+    let id = Id::new("lower-scrolls");
+    let scrolled = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    let scrolls = content > view.height();
+    ui.data_mut(|d| d.insert_temp(id, scrolls));
+    if !scrolls {
+        add(ui, view.top());
+        return;
+    }
+    let mut child = ui.new_child(UiBuilder::new().max_rect(view));
+    // egui leaves this much above whatever it scrolls to.
+    child.spacing_mut().item_spacing.y = 0.0;
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt("lower")
+        .auto_shrink([false, false]);
+    if !scrolled {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    let output = area.show(&mut child, |ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(view.width(), content), egui::Sense::hover());
+        add(ui, rect.top());
+        follow_focus(ui, look);
+    });
+    controls::fade_scrolled(ui, look, &output);
+}
+
+/// Inside a scroll area: bring a control into view when the keyboard moves
+/// to it.
+pub fn follow_focus(ui: &Ui, look: &Look) {
+    let id = Id::new("followed-focus").with(ui.id());
+    let focused = ui.memory(|m| m.focused());
+    let before = ui.data(|d| d.get_temp::<Option<Id>>(id)).flatten();
+    if focused == before {
+        return;
+    }
+    ui.data_mut(|d| d.insert_temp(id, focused));
+    let Some(response) = focused.and_then(|f| ui.ctx().read_response(f)) else {
+        return;
+    };
+    if look.keyboard && ui.min_rect().contains_rect(response.rect) {
+        ui.scroll_to_rect(response.rect.expand(12.0), None);
     }
 }
 
@@ -278,5 +438,60 @@ pub fn apply_shortcut(studio: &mut Studio, shortcut: Shortcut) {
             studio.set_hue(h, true);
         }
         Shortcut::Scene(n) => studio.apply_nth_scene(n),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(w: f32, h: f32) -> (Plan, f32) {
+        let margin = (w * 0.05).clamp(18.0, 30.0);
+        let top = margin * 0.75 + top::HEIGHT;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+        (
+            Plan::new(screen, top, margin, (w - 2.0 * margin) / 1.6),
+            top,
+        )
+    }
+
+    /// At every size down to the minimum the parts follow one another
+    /// without overlap, and the shelf, toggles and a note fit unscrolled.
+    #[test]
+    fn nothing_overlaps_at_any_size() {
+        for w in (300..=1400).step_by(20) {
+            for h in 360..=1200 {
+                let (w, h) = (w as f32, h as f32);
+                let (p, top) = plan(w, h);
+                let digits = p.size * light::DIGIT_HEIGHT;
+                assert!(p.size >= 48.0, "{w}x{h}: {p:?}");
+                assert!(p.numeral >= top + 4.0, "{w}x{h}: {p:?}");
+                assert!(p.description >= p.numeral + digits + 8.0);
+                assert!(p.ribbons >= p.description + DESC);
+                let ribbons_end = p.ribbons + 2.0 * p.ribbon_row;
+                match p.lower {
+                    Lower::Apart { rhythm, shelf } => {
+                        assert!(rhythm >= ribbons_end);
+                        let end = rhythm + rhythm::TOGGLES + rhythm::EXTENSION;
+                        assert!(end <= shelf, "{w}x{h}: {p:?}");
+                    }
+                    Lower::Together {
+                        top,
+                        bottom,
+                        horizon,
+                    } => {
+                        assert!(top >= ribbons_end);
+                        let end = top + LOWER_MIN + horizon.unwrap_or(0.0);
+                        assert!(end <= bottom + 0.01, "{w}x{h}: {p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_size_has_the_roomy_layout() {
+        let [w, h] = crate::window::DEFAULT_SIZE;
+        assert!(matches!(plan(w, h).0.lower, Lower::Apart { .. }));
     }
 }

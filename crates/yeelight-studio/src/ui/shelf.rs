@@ -7,12 +7,24 @@ use eframe::egui::{
 };
 use yeelight_core::{ColorMode, LightState, Scene, SceneColor};
 
-use super::controls::{self, Kind, Look};
+use super::controls::{self, Kind, Look, Side};
 use crate::app::Studio;
 use crate::theme;
 
 pub const SLOT: egui::Vec2 = vec2(62.0, 66.0);
 const DOT: f32 = 15.0;
+
+/// Narrower than this, naming a scene takes two rows.
+const NAMING_ONE_ROW: f32 = 356.0;
+
+/// Height the shelf needs at `width`.
+pub fn height(studio: &Studio, width: f32) -> f32 {
+    if studio.naming.is_some() && width < NAMING_ONE_ROW {
+        80.0
+    } else {
+        SLOT.y
+    }
+}
 
 pub fn naming_id() -> Id {
     Id::new("scene-name")
@@ -39,9 +51,6 @@ fn matches(scene: &Scene, light: &LightState) -> bool {
         _ => false,
     }
 }
-
-/// How far the clipped edges fade into the field.
-const FADE: f32 = 36.0;
 
 pub fn shelf(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
     if studio.naming.is_some() {
@@ -89,41 +98,11 @@ pub fn shelf(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
     let hidden = output.content_size.x - output.inner_rect.width();
     let view = output.inner_rect;
     if offset > 1.0 {
-        fade(ui, look, view, true);
+        controls::fade(ui, look, view, Side::Left);
     }
     if hidden - offset > 1.0 {
-        fade(ui, look, view, false);
+        controls::fade(ui, look, view, Side::Right);
     }
-}
-
-/// A band at one edge of `view` that goes from clear to the field's own
-/// colour, so dots slide out of sight rather than being cut.
-fn fade(ui: &Ui, look: &Look, view: Rect, left: bool) {
-    let band = if left {
-        Rect::from_min_max(view.min, pos2(view.left() + FADE, view.bottom()))
-    } else {
-        Rect::from_min_max(pos2(view.right() - FADE, view.top()), view.max)
-    };
-    let mut mesh = egui::Mesh::default();
-    let steps = 6;
-    for j in 0..=steps {
-        let y = band.top() + band.height() * j as f32 / steps as f32;
-        for (x, opaque) in [(band.left(), left), (band.right(), !left)] {
-            let field = look.field_at(pos2(x, y));
-            let colour = if opaque {
-                field
-            } else {
-                field.gamma_multiply(0.0)
-            };
-            mesh.colored_vertex(pos2(x, y), colour);
-        }
-    }
-    for j in 0..steps as u32 {
-        let a = j * 2;
-        mesh.add_triangle(a, a + 1, a + 2);
-        mesh.add_triangle(a + 1, a + 3, a + 2);
-    }
-    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 fn name_below(ui: &Ui, rect: Rect, name: &str, color: Color32) {
@@ -267,12 +246,15 @@ fn add_slot(ui: &mut Ui, look: &Look, studio: &mut Studio) {
 }
 
 /// Inline naming: a dot of the current light, the name, and two buttons.
+/// In a narrow window the buttons go under the name, in the caption's place.
 fn naming_row(ui: &mut Ui, look: &Look, studio: &mut Studio) {
     let p = look.p;
+    let one_row = ui.available_width() >= NAMING_ONE_ROW;
     let preview = yeelight_core::state_color(&studio.light);
     let preview = Color32::from_rgb(preview.r, preview.g, preview.b);
     let mut save = false;
-    let mut cancel = false;
+    let mut cancel = ui.input(|i| i.key_pressed(Key::Escape));
+    let mut ready = false;
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
@@ -282,7 +264,8 @@ fn naming_row(ui: &mut Ui, look: &Look, studio: &mut Studio) {
         ui.painter()
             .circle_stroke(dot_rect.center(), DOT, Stroke::new(1.0, p.faint(0.35)));
         let mut name = studio.naming.clone().unwrap_or_default();
-        let width = (ui.available_width() - 190.0).clamp(110.0, 220.0);
+        let buttons = if one_row { 192.0 } else { 0.0 };
+        let width = (ui.available_width() - buttons).clamp(100.0, 220.0);
         let output = controls::line_edit(
             ui,
             look,
@@ -296,25 +279,26 @@ fn naming_row(ui: &mut Ui, look: &Look, studio: &mut Studio) {
         if output.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             save = true;
         }
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
-            cancel = true;
-        }
         studio.naming = Some(name.chars().take(yeelight_core::SCENE_NAME_MAX).collect());
-        let ready = !name.trim().is_empty();
-        if controls::button(ui, look, "Save scene", Kind::Primary, ready).clicked() {
-            save = true;
-        }
-        if controls::button(ui, look, "Cancel", Kind::Quiet, true).clicked() {
-            cancel = true;
+        ready = !name.trim().is_empty();
+        if one_row {
+            naming_buttons(ui, look, ready, &mut save, &mut cancel);
         }
     });
-    ui.add_space(6.0);
-    controls::text(
-        ui,
-        "Saves the light as it is now: colour and brightness.",
-        theme::small(),
-        p.muted,
-    );
+    if one_row {
+        ui.add_space(6.0);
+        controls::text(
+            ui,
+            "Saves the light as it is now: colour and brightness.",
+            theme::small(),
+            p.muted,
+        );
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            naming_buttons(ui, look, ready, &mut save, &mut cancel);
+        });
+    }
     if save {
         let name = studio.naming.clone().unwrap_or_default();
         if studio.save_scene(&name) {
@@ -325,4 +309,9 @@ fn naming_row(ui: &mut Ui, look: &Look, studio: &mut Studio) {
     } else if cancel {
         studio.naming = None;
     }
+}
+
+fn naming_buttons(ui: &mut Ui, look: &Look, ready: bool, save: &mut bool, cancel: &mut bool) {
+    *save |= controls::button(ui, look, "Save scene", Kind::Primary, ready).clicked();
+    *cancel |= controls::button(ui, look, "Cancel", Kind::Quiet, true).clicked();
 }
