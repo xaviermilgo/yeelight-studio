@@ -253,7 +253,7 @@ pub fn steps(stage: &Stage, pairing_network: Option<&str>, provisioned: bool) ->
                     status: Status::YourTurn,
                     line,
                     next: Some(
-                        "Switch it on at the wall. A new or reset light opens its own network within a minute. Then search again."
+                        "Switch it on at the wall. A new or reset light opens its own network within a minute. The app keeps looking; search again to check for that network too."
                             .to_owned(),
                     ),
                 },

@@ -79,6 +79,9 @@ Click the icon to open the window. Middle-click it to turn the light on or off.
 Closing the window keeps the app running in the tray; use Quit there to stop it.
 Without a tray, closing the window quits the app.
 
+Only one copy of the app runs at a time: opening it again brings back the window of the one already running.
+`yeelight-studio --toggle` turns the light on or off, starting the app if it is not running, and `yeelight-studio --quit` stops it.
+
 ## Use the command line
 
 ```sh
