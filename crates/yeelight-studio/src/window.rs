@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, IconData, RawInput, ViewportBuilder};
 
 use crate::app::Studio;
-use crate::contrast::Lin;
 use crate::screenshot::Script;
 use crate::theme::{self, Palette};
 use crate::tray::TrayEvent;
@@ -64,27 +63,13 @@ pub fn run(studio: &mut Studio, waker: &Waker, script: Option<&mut Script>) -> e
     result
 }
 
-/// A soft disc of warm light, for the window icon.
+/// The app logo, rendered from `assets/yeelight-studio.svg`. Wayland ignores
+/// it and takes the icon from the menu entry instead (see `desktop_entry`).
 fn icon() -> IconData {
-    let n = 64u32;
-    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
-    let c = (n as f32 - 1.0) / 2.0;
-    for y in 0..n {
-        for x in 0..n {
-            let d = ((x as f32 - c).hypot(y as f32 - c)) / c;
-            let glow = (1.0 - d).clamp(0.0, 1.0);
-            let a = ((1.0 - d) * 24.0).clamp(0.0, 1.0);
-            let warm =
-                Lin::from_srgb8(255, 176, 92).lerp(Lin::from_srgb8(255, 236, 200), glow * glow);
-            let [r, g, b] = warm.to_srgb8();
-            rgba.extend_from_slice(&[r, g, b, (a * 255.0) as u8]);
-        }
-    }
-    IconData {
-        rgba,
-        width: n,
-        height: n,
-    }
+    eframe::icon_data::from_png_bytes(include_bytes!(
+        "../../../assets/logo/yeelight-studio-256.png"
+    ))
+    .expect("the embedded logo is a valid PNG")
 }
 
 struct WindowApp<'a> {
@@ -188,5 +173,14 @@ impl eframe::App for WindowApp<'_> {
             }
             ctx.request_repaint_after(next);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_embedded_logo_decodes() {
+        let icon = super::icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
     }
 }

@@ -8,6 +8,7 @@
 //! yeelight-studio --reduced-motion   no easing or bloom (also YEELIGHT_REDUCED_MOTION=1)
 //! yeelight-studio --toggle           turn the light on or off
 //! yeelight-studio --quit             quit the running studio
+//! yeelight-studio --no-menu-entry    do not add the app to the applications menu
 //! ```
 //!
 //! Only one studio runs at a time: a second launch passes its request to the
@@ -18,6 +19,7 @@
 
 mod app;
 mod contrast;
+mod desktop_entry;
 mod field;
 mod instance;
 mod mock;
@@ -45,14 +47,15 @@ use crate::worker::{Connector, LanConnector, Waker};
 
 const USAGE: &str = "\
 Usage: yeelight-studio [--demo | --demo-setup | --screenshot DIR] [--reduced-motion]
-                       [--toggle | --quit]
+                       [--toggle | --quit] [--no-menu-entry]
 
   --demo             run against a light that lives in memory (no network)
   --demo-setup       as --demo, starting with the setup sequence
   --screenshot DIR   save one PNG per review state into DIR, then exit
   --reduced-motion   change colours instantly (or set YEELIGHT_REDUCED_MOTION=1)
   --toggle           turn the light on or off, starting the app if needed
-  --quit             quit the app if it is running";
+  --quit             quit the app if it is running
+  --no-menu-entry    do not add the app to the applications menu";
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -61,6 +64,7 @@ struct Args {
     reduced_motion: bool,
     /// What to ask of a studio that is already running (default: show).
     command: Option<Command>,
+    no_menu_entry: bool,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -81,6 +85,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     return Err("--toggle and --quit cannot be combined".to_owned());
                 }
             }
+            "--no-menu-entry" => out.no_menu_entry = true,
             "--screenshot" => {
                 let dir = args
                     .next()
@@ -133,6 +138,11 @@ fn main() -> ExitCode {
         Ok(instance) => instance,
         Err(code) => return code,
     };
+
+    // Only the studio that stays: a launch that handed over has exited above.
+    if args.demo.is_none() && !args.no_menu_entry {
+        desktop_entry::ensure();
+    }
 
     match run_studio(&args, instance) {
         Ok(()) => ExitCode::SUCCESS,
@@ -261,5 +271,6 @@ mod tests {
         );
         assert_eq!(parse(&["--quit"]).unwrap().command, Some(Command::Quit));
         assert!(parse(&["--toggle", "--quit"]).is_err());
+        assert!(parse(&["--no-menu-entry"]).unwrap().no_menu_entry);
     }
 }
