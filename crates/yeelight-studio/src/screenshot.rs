@@ -1,8 +1,8 @@
 //! `--screenshot <dir>`: render a fixed set of states against the demo
 //! light, save one PNG per state with egui's viewport screenshot, and exit.
 //!
-//! Runs unattended. Images are taken at twice the logical size (a 440 x 700
-//! window gives an 880 x 1400 image). Under a headless X server:
+//! Runs unattended. Images are taken at twice the logical size (a 400 x 620
+//! window gives an 800 x 1240 image). Under a headless X server:
 //! `env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 2800x2000x24" yeelight-studio --screenshot shots`.
 
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use crate::app::{Conn, Studio};
 use crate::mock::{self, DemoConnector, Scenario};
 use crate::setup::{explain, During, Stage};
 use crate::ui::light;
-use crate::window::DEFAULT_SIZE;
+use crate::window::{DEFAULT_SIZE, MIN_SIZE};
 use crate::worker::{self, Waker};
 
 /// Pixels per logical point in the saved images.
@@ -42,11 +42,62 @@ struct Shot {
 }
 
 const fn shot(name: &'static str, prepare: fn(&mut Studio, &Context, &mut bool)) -> Shot {
+    sized(name, DEFAULT_SIZE, prepare)
+}
+
+const fn sized(
+    name: &'static str,
+    size: [f32; 2],
+    prepare: fn(&mut Studio, &Context, &mut bool),
+) -> Shot {
     Shot {
         name,
-        size: DEFAULT_SIZE,
+        size,
         prepare,
     }
+}
+
+/// The light's own network is in range and wants the home Wi-Fi's details.
+fn wifi_step(s: &mut Studio) {
+    s.pairing_network = Some(mock::DEMO_PAIRING_NETWORK.to_owned());
+    s.wifi_ssid = mock::DEMO_SSID.to_owned();
+    s.wifi_password = mock::DEMO_PASSWORD.to_owned();
+    s.conn = Conn::Setup(Stage::NeedsWifi {
+        pairing_network: mock::DEMO_PAIRING_NETWORK.to_owned(),
+        creds: Some(WifiCreds {
+            ssid: mock::DEMO_SSID.to_owned(),
+            password: Some(mock::DEMO_PASSWORD.to_owned()),
+        }),
+    });
+}
+
+/// The connection details with a few lines of log.
+fn details(s: &mut Studio) {
+    s.apply_scene(&Scene::ct("", 3400, 60));
+    s.details_open = true;
+    s.log.clear();
+    for line in [
+        "Looking for the light on this network.".to_owned(),
+        format!("Found Reading lamp at {}.", mock::DEMO_IP),
+        "Connected.".to_owned(),
+        "A change didn't reach the light: the light didn't reply in time.".to_owned(),
+        "Sent it again; the light has it now.".to_owned(),
+    ] {
+        s.push_log(line);
+    }
+}
+
+fn running_flow(s: &mut Studio) {
+    s.apply_scene(&Scene::ct("", 3000, 70));
+    s.pinned_flow_phase = Some(Duration::from_millis(5600));
+    s.toggle_flow();
+    s.start_flow();
+}
+
+fn naming(s: &mut Studio, ctx: &Context) {
+    s.apply_scene(&Scene::rgb("", Rgb::new(255, 120, 70), 30));
+    s.naming = Some("Evening reading".to_owned());
+    ctx.memory_mut(|m| m.request_focus(crate::ui::shelf::naming_id()));
 }
 
 fn shots() -> Vec<Shot> {
@@ -67,12 +118,7 @@ fn shots() -> Vec<Shot> {
             s.apply_scene(&Scene::ct("", 2700, 40));
             s.toggle_power();
         }),
-        shot("flow-running", |s, _, _| {
-            s.apply_scene(&Scene::ct("", 3000, 70));
-            s.pinned_flow_phase = Some(Duration::from_millis(5600));
-            s.toggle_flow();
-            s.start_flow();
-        }),
+        shot("flow-running", |s, _, _| running_flow(s)),
         shot("daylight-rhythm", |s, _, _| {
             s.toggle_daylight();
         }),
@@ -80,11 +126,7 @@ fn shots() -> Vec<Shot> {
             s.toggle_daylight();
             s.set_brightness(64, true);
         }),
-        shot("scene-naming", |s, ctx, _| {
-            s.apply_scene(&Scene::rgb("", Rgb::new(255, 120, 70), 30));
-            s.naming = Some("Evening reading".to_owned());
-            ctx.memory_mut(|m| m.request_focus(crate::ui::shelf::naming_id()));
-        }),
+        shot("scene-naming", |s, ctx, _| naming(s, ctx)),
         shot("keyboard-focus", |s, ctx, nav| {
             s.apply_scene(&Scene::rgb("", Rgb::new(70, 110, 255), 80));
             *nav = true;
@@ -102,18 +144,7 @@ fn shots() -> Vec<Shot> {
             }
             s.conn = Conn::Setup(Stage::NotFound { last_seen: None });
         }),
-        shot("setup-wifi-step", |s, _, _| {
-            s.pairing_network = Some(mock::DEMO_PAIRING_NETWORK.to_owned());
-            s.wifi_ssid = mock::DEMO_SSID.to_owned();
-            s.wifi_password = mock::DEMO_PASSWORD.to_owned();
-            s.conn = Conn::Setup(Stage::NeedsWifi {
-                pairing_network: mock::DEMO_PAIRING_NETWORK.to_owned(),
-                creds: Some(WifiCreds {
-                    ssid: mock::DEMO_SSID.to_owned(),
-                    password: Some(mock::DEMO_PASSWORD.to_owned()),
-                }),
-            });
-        }),
+        shot("setup-wifi-step", |s, _, _| wifi_step(s)),
         shot("setup-error", |s, _, _| {
             s.pairing_network = Some(mock::DEMO_PAIRING_NETWORK.to_owned());
             s.wifi_ssid = mock::DEMO_SSID.to_owned();
@@ -135,34 +166,43 @@ fn shots() -> Vec<Shot> {
                 During::Provisioning,
             )));
         }),
-        shot("connected-details", |s, _, _| {
-            s.apply_scene(&Scene::ct("", 3400, 60));
-            s.details_open = true;
-            s.log.clear();
-            for line in [
-                "Looking for the light on this network.".to_owned(),
-                format!("Found Reading lamp at {}.", mock::DEMO_IP),
-                "Connected.".to_owned(),
-                "A change didn't reach the light: the light didn't reply in time.".to_owned(),
-                "Sent it again; the light has it now.".to_owned(),
-            ] {
-                s.push_log(line);
-            }
+        shot("connected-details", |s, _, _| details(s)),
+        sized("small-window", [360.0, 480.0], |s, _, _| {
+            s.apply_scene(&Scene::ct("", 2200, 30));
         }),
-        Shot {
-            name: "small-window",
-            size: [380.0, 600.0],
-            prepare: |s, _, _| {
-                s.apply_scene(&Scene::ct("", 2200, 30));
-            },
-        },
-        Shot {
-            name: "wide-window",
-            size: [1280.0, 800.0],
-            prepare: |s, _, _| {
-                s.apply_scene(&Scene::ct("", 4300, 75));
-            },
-        },
+        sized("small-window-daylight", [360.0, 480.0], |s, _, _| {
+            s.toggle_daylight();
+        }),
+        sized("small-window-flow", [360.0, 480.0], |s, _, _| {
+            running_flow(s);
+        }),
+        sized("smallest-window", MIN_SIZE, |s, _, _| {
+            s.apply_scene(&Scene::ct("", 4000, 100));
+        }),
+        sized("smallest-window-off", MIN_SIZE, |s, _, _| {
+            s.toggle_power();
+        }),
+        sized("smallest-window-note", MIN_SIZE, |s, _, _| {
+            s.toggle_daylight();
+            s.set_brightness(64, true);
+        }),
+        sized("smallest-window-flow", MIN_SIZE, |s, _, _| {
+            running_flow(s);
+        }),
+        sized("smallest-window-naming", MIN_SIZE, |s, ctx, _| {
+            naming(s, ctx);
+        }),
+        sized("smallest-window-details", MIN_SIZE, |s, _, _| details(s)),
+        sized("smallest-window-setup", MIN_SIZE, |s, _, _| {
+            s.conn = Conn::Setup(Stage::NotFound { last_seen: None });
+        }),
+        sized("smallest-window-wifi", MIN_SIZE, |s, _, _| wifi_step(s)),
+        sized("wide-window", [1280.0, 800.0], |s, _, _| {
+            s.apply_scene(&Scene::ct("", 4300, 75));
+        }),
+        sized("wide-short-window", [800.0, 400.0], |s, _, _| {
+            s.apply_scene(&Scene::rgb("", Rgb::new(150, 90, 255), 55));
+        }),
     ]
 }
 
