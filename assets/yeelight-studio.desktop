@@ -12,3 +12,12 @@ Terminal=false
 Categories=Utility;
 StartupNotify=true
 StartupWMClass=yeelight-studio
+Actions=toggle;quit;
+
+[Desktop Action toggle]
+Name=Turn light on or off
+Exec=@EXEC@ --toggle
+
+[Desktop Action quit]
+Name=Quit
+Exec=@EXEC@ --quit

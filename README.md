@@ -1,3 +1,5 @@
+<img src="assets/yeelight-studio.svg" width="96" alt="Yeelight Studio logo: a dusk-blue window lit by a warm lamp rising from its lower edge">
+
 # yeelight-studio
 
 A small desktop app, tray icon and command-line tool for controlling a Yeelight colour bulb from Linux.
@@ -23,6 +25,8 @@ cd yeelight-studio
 ```
 
 This builds both programs, puts them in `~/.local/bin`, and adds the app and its icon to your launcher.
+
+If you run the app without `install.sh`, it adds its own menu entry and icon under `~/.local/share` the first time it starts. It leaves an entry that still works alone. Start it with `--no-menu-entry` to skip this.
 
 To also start the app when you log in:
 

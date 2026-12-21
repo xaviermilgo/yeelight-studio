@@ -95,10 +95,12 @@ exec_quote() {
     printf '"%s"' "$s"
 }
 
-# Render the desktop entry template into $1, appending any extra lines.
+# Render the desktop entry template into $1. Extra lines go at the end of the
+# main group, before the first blank line, so they stay out of the actions.
 write_desktop_entry() {
     local dest=$1 content exec_line try_exec tmp_dir tmp
     shift
+    local head tail
     content=$(<"$source_dir/assets/$app_id.desktop")
     exec_line=$(exec_quote "$bin_dir/yeelight-studio")
     try_exec=${bin_dir//\\/\\\\}
@@ -108,9 +110,12 @@ write_desktop_entry() {
     # A temp directory keeps the .desktop name, which the validator wants.
     tmp_dir=$(mktemp -d "$(dirname -- "$dest")/.$app_id.XXXXXX")
     tmp=$tmp_dir/$app_id.desktop
+    head=${content%%$'\n\n'*}
+    tail=${content#"$head"}
     {
-        printf '%s\n' "$content"
+        printf '%s\n' "$head"
         for line in "$@"; do printf '%s\n' "$line"; done
+        printf '%s\n' "${tail#$'\n'}"
     } >"$tmp"
     chmod 644 "$tmp"
     if command -v desktop-file-validate >/dev/null 2>&1; then

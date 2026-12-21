@@ -1,19 +1,35 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Yeelight Studio application icon: a glowing lamp globe on a small base.
-     Original artwork for this project; deliberately simple so it reads at 16 px. -->
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<!-- Yeelight Studio logo: a window at dusk, lit by the lamp rising from its lower edge.
+     Original artwork for this project. The window sits on an 8-unit grid, so its
+     edges stay sharp at 16, 32 and 64 px. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
   <title>Yeelight Studio</title>
   <defs>
-    <radialGradient id="glow" cx="0.4" cy="0.36" r="0.7">
-      <stop offset="0" stop-color="#FFF4D6"/>
-      <stop offset="0.45" stop-color="#FFC861"/>
-      <stop offset="1" stop-color="#F28C1B"/>
+    <!-- The bloom: warm at the lamp, back to dusk indigo at the far corners. -->
+    <radialGradient id="bloom" gradientUnits="userSpaceOnUse" cx="64" cy="100" r="92">
+      <stop offset="0.38" stop-color="#EE9650"/>
+      <stop offset="0.5" stop-color="#A3674F"/>
+      <stop offset="0.66" stop-color="#5A4650"/>
+      <stop offset="0.84" stop-color="#31344B"/>
+      <stop offset="1" stop-color="#232B45"/>
     </radialGradient>
+    <radialGradient id="lamp" gradientUnits="userSpaceOnUse" cx="64" cy="100" r="36">
+      <stop offset="0" stop-color="#FFF6E2"/>
+      <stop offset="0.6" stop-color="#FFE8BA"/>
+      <stop offset="1" stop-color="#FFCB7C"/>
+    </radialGradient>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="0" y1="8" x2="0" y2="84">
+      <stop offset="0" stop-color="#8C9AD0" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#8C9AD0" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="window">
+      <rect x="8" y="8" width="112" height="112" rx="26"/>
+    </clipPath>
   </defs>
-  <!-- globe with a short neck -->
-  <path d="M32 4C20.4 4 11 13.4 11 25c0 7.3 3.7 13.7 9.4 17.5V47h23.2v-4.5C49.3 38.7 53 32.3 53 25 53 13.4 43.6 4 32 4z"
-        fill="url(#glow)" stroke="#2A2A30" stroke-width="3" stroke-linejoin="round"/>
-  <!-- base -->
-  <rect x="21" y="49.5" width="22" height="5" rx="2.5" fill="#2A2A30"/>
-  <rect x="24.5" y="56.5" width="15" height="4.5" rx="2.25" fill="#2A2A30"/>
+  <g clip-path="url(#window)">
+    <rect x="8" y="8" width="112" height="112" fill="url(#bloom)"/>
+    <!-- A faint rim (half is clipped away) keeps the window's top edge visible on dark panels. -->
+    <rect x="8" y="8" width="112" height="112" rx="26" fill="none" stroke="url(#rim)" stroke-width="4"/>
+    <circle cx="64" cy="100" r="36" fill="url(#lamp)"/>
+  </g>
 </svg>
