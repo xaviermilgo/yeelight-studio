@@ -29,14 +29,20 @@ pub fn setup(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
             ui.set_width(rect.width());
             ui.spacing_mut().item_spacing.y = 4.0;
             controls::text(ui, "Set up your light", theme::title(), p.fg);
-            ui.add_space(4.0);
-            controls::para(
-                ui,
-                "Yeelight Studio can't reach your light yet. Three steps get it going.",
-                theme::body(),
-                p.muted,
-            );
-            ui.add_space(22.0);
+            // The shortest windows go straight to the steps, so the first
+            // one's button is in sight.
+            if rect.height() >= 340.0 {
+                ui.add_space(4.0);
+                controls::para(
+                    ui,
+                    "Yeelight Studio can't reach your light yet. Three steps get it going.",
+                    theme::body(),
+                    p.muted,
+                );
+                ui.add_space(22.0);
+            } else {
+                ui.add_space(12.0);
+            }
 
             let shown = steps(
                 &stage,
