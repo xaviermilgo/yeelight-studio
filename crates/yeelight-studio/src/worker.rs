@@ -12,6 +12,7 @@
 //! * reads the bulb's state every couple of seconds while connected,
 //!   reporting it with the newest command it had finished (see
 //!   [`crate::model::reconcile`]);
+//! * keeps looking for a light that is gone, on the schedule in [`Retry`];
 //! * re-applies the daylight curve about once a minute while that rhythm
 //!   is on.
 
@@ -44,6 +45,16 @@ pub const BUDGET_PER_MINUTE: usize = 48;
 pub const POLL_RESERVE: usize = 16;
 /// Failed reads in a row before the bulb counts as lost.
 pub const LOST_AFTER: u32 = 2;
+/// Pauses between attempts to find a light that is gone; the last repeats.
+pub const RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+    Duration::from_secs(60),
+];
+/// Quiet time after any attempt before the window may ask for another.
+pub const LOOK_NOW_GAP: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // Messages
@@ -71,6 +82,9 @@ pub enum Command {
     },
     /// Connect to a light that should already be on the LAN (step 3 again).
     Connect,
+    /// The user is looking at the window: if the light is gone, try it now
+    /// rather than at the next scheduled retry.
+    LookNow,
 }
 
 impl Command {
@@ -81,6 +95,7 @@ impl Command {
             Command::Brightness(_) => Some(0),
             Command::Ct(_) | Command::Hsv(..) | Command::Rgb(_) => Some(1),
             Command::StartFlow(_) => Some(2),
+            Command::LookNow => Some(3),
             _ => None,
         }
     }
@@ -302,7 +317,8 @@ fn cost(cmd: &Command) -> usize {
         Command::Daylight(false)
         | Command::Search
         | Command::Provision { .. }
-        | Command::Connect => 0,
+        | Command::Connect
+        | Command::LookNow => 0,
         _ => 1,
     }
 }
@@ -326,6 +342,73 @@ pub fn coalesce(batch: Vec<Envelope>) -> Vec<Envelope> {
 }
 
 // ---------------------------------------------------------------------------
+// Finding a lost light again
+// ---------------------------------------------------------------------------
+
+/// When to try a light that is gone.
+///
+/// Two independent deadlines: the schedule, which backs off through
+/// [`RETRY_DELAYS`], and an extra attempt the window can ask for. A request
+/// only ever sets the second, so nothing the user does with the window can
+/// push the schedule later.
+#[derive(Debug, Clone)]
+struct Retry {
+    delays: Vec<Duration>,
+    gap: Duration,
+    step: usize,
+    /// The next scheduled attempt; `None` when not looking.
+    due: Option<Instant>,
+    /// The attempt the window asked for, if one is outstanding.
+    asked: Option<Instant>,
+    last_attempt: Option<Instant>,
+}
+
+impl Retry {
+    fn new(delays: &[Duration], gap: Duration) -> Self {
+        Self {
+            delays: delays.to_vec(),
+            gap,
+            step: 0,
+            due: None,
+            asked: None,
+            last_attempt: None,
+        }
+    }
+
+    /// Stop looking: connected, or setup needs the user.
+    fn stop(&mut self) {
+        self.step = 0;
+        self.due = None;
+        self.asked = None;
+    }
+
+    /// An attempt ended at `now` without finding the light. The schedule
+    /// moves on only if its own deadline has passed.
+    fn failed(&mut self, now: Instant) {
+        self.last_attempt = Some(now);
+        self.asked = None;
+        match self.due {
+            Some(due) if now < due => return,
+            Some(_) => self.step = (self.step + 1).min(self.delays.len() - 1),
+            None => self.step = 0,
+        }
+        self.due = Some(now + self.delays[self.step]);
+    }
+
+    /// The window asks for an attempt: at once, or as soon as the last one
+    /// is `gap` ago. Asking again changes nothing.
+    fn ask(&mut self, now: Instant) {
+        if self.due.is_some() && self.asked.is_none() {
+            self.asked = Some(self.last_attempt.map_or(now, |at| now.max(at + self.gap)));
+        }
+    }
+
+    fn next(&self) -> Option<Instant> {
+        self.due.into_iter().chain(self.asked).min()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The thread
 // ---------------------------------------------------------------------------
 
@@ -341,6 +424,16 @@ pub fn spawn_with_budget(
     waker: Waker,
     per_minute: usize,
 ) -> WorkerHandle {
+    let retry = Retry::new(&RETRY_DELAYS, LOOK_NOW_GAP);
+    spawn_with(connector, waker, per_minute, retry)
+}
+
+fn spawn_with(
+    connector: Box<dyn Connector>,
+    waker: Waker,
+    per_minute: usize,
+    retry: Retry,
+) -> WorkerHandle {
     let (tx, cmd_rx) = mpsc::channel();
     let (ev_tx, rx) = mpsc::channel();
     let worker = Worker {
@@ -354,6 +447,7 @@ pub fn spawn_with_budget(
         last_daylight: None,
         next_poll: Instant::now(),
         failures: 0,
+        retry,
     };
     thread::Builder::new()
         .name("light-worker".into())
@@ -377,6 +471,7 @@ struct Worker {
     last_daylight: Option<Instant>,
     next_poll: Instant,
     failures: u32,
+    retry: Retry,
 }
 
 impl Worker {
@@ -429,6 +524,8 @@ impl Worker {
                     .map_or_else(Instant::now, |at| at + DAYLIGHT_EVERY);
                 t = t.min(due);
             }
+        } else if let Some(at) = self.retry.next() {
+            t = t.min(at);
         }
         t
     }
@@ -450,6 +547,7 @@ impl Worker {
         )));
         self.bulb = Some((bulb, info.clone()));
         self.failures = 0;
+        self.retry.stop();
         self.next_poll = Instant::now() + POLL_EVERY;
         self.emit(Event::Connected {
             info,
@@ -459,14 +557,25 @@ impl Worker {
     }
 
     fn search(&mut self) {
-        let mut progress = self.progress_sink();
         self.bulb = None;
         self.emit(Event::Setup(Stage::Searching));
+        if !self.detect_and_connect() {
+            self.retry.failed(Instant::now());
+        }
+    }
+
+    /// The full search. False if the light is still missing; true if it is
+    /// connected or waiting for Wi-Fi details, when there is nothing to retry.
+    fn detect_and_connect(&mut self) -> bool {
+        let mut progress = self.progress_sink();
         match self.connector.detect(&mut progress) {
             Ok(DetectedState::Connected(info)) => {
                 self.emit(Event::Setup(Stage::Connecting));
                 match self.connector.connect(Some(info.ip), &mut progress) {
-                    Ok(link) => self.connected(link),
+                    Ok(link) => {
+                        self.connected(link);
+                        return true;
+                    }
                     Err(e) => {
                         progress(&format!("Connecting stopped: {}.", cause(&e)));
                         self.emit(Event::Setup(Stage::ConnectFailed(explain(
@@ -491,6 +600,9 @@ impl Worker {
                     pairing_network: ssid,
                     creds,
                 }));
+                // Retrying now would pull the form from under the user.
+                self.retry.stop();
+                return true;
             }
             Ok(DetectedState::Lost { ip }) => self.emit(Event::Setup(Stage::NotFound {
                 last_seen: Some(ip),
@@ -506,10 +618,12 @@ impl Worker {
                 ))));
             }
         }
+        false
     }
 
     fn provision(&mut self, ssid: &str, password: &str) {
         let mut progress = self.progress_sink();
+        self.retry.stop();
         self.emit(Event::Setup(Stage::Provisioning));
         match self.connector.provision(ssid, password, &mut progress) {
             Ok(outcome) => {
@@ -540,6 +654,21 @@ impl Worker {
                     &e,
                     crate::setup::During::Connecting,
                 ))));
+                self.retry.failed(Instant::now());
+            }
+        }
+    }
+
+    /// One quiet attempt to find a light that is gone. The window keeps
+    /// showing what it showed, so it does not flicker on every retry, and the
+    /// computer's Wi-Fi is not scanned. Every step in it has a time limit.
+    fn look_again(&mut self) {
+        let mut progress = self.progress_sink();
+        match self.connector.connect(None, &mut progress) {
+            Ok(link) => self.connected(link),
+            Err(e) => {
+                progress(&format!("Still no light: {}.", cause(&e)));
+                self.retry.failed(Instant::now());
             }
         }
     }
@@ -560,6 +689,13 @@ impl Worker {
             }
             Command::Connect => {
                 self.wait_and_connect();
+                self.done = seq;
+                return false;
+            }
+            Command::LookNow => {
+                if self.bulb.is_none() {
+                    self.retry.ask(Instant::now());
+                }
                 self.done = seq;
                 return false;
             }
@@ -636,6 +772,9 @@ impl Worker {
     fn tick(&mut self) {
         let now = Instant::now();
         if self.bulb.is_none() {
+            if self.retry.next().is_some_and(|at| now >= at) {
+                self.look_again();
+            }
             return;
         }
         if self.daylight
@@ -821,5 +960,187 @@ mod tests {
                 }
             }
         }
+    }
+
+    const SEC: Duration = Duration::from_secs(1);
+
+    fn retry_after_first_failure(t0: Instant) -> Retry {
+        let mut retry = Retry::new(&RETRY_DELAYS, LOOK_NOW_GAP);
+        assert_eq!(retry.next(), None);
+        retry.failed(t0);
+        retry
+    }
+
+    #[test]
+    fn retries_back_off_and_never_stop() {
+        let mut now = Instant::now();
+        let mut retry = retry_after_first_failure(now);
+        for secs in [5, 10, 20, 40, 60, 60, 60] {
+            let due = retry.next().unwrap();
+            assert_eq!(due - now, secs * SEC);
+            now = due;
+            retry.failed(now);
+        }
+        retry.stop();
+        assert_eq!(retry.next(), None);
+    }
+
+    #[test]
+    fn asking_never_delays_the_schedule() {
+        let t0 = Instant::now();
+        let mut retry = retry_after_first_failure(t0);
+        retry.failed(t0 + 5 * SEC);
+        retry.failed(t0 + 15 * SEC);
+        let due = t0 + 35 * SEC;
+        assert_eq!(retry.next(), Some(due));
+
+        // Focus every 100 ms until the scheduled attempt.
+        let mut attempts = Vec::new();
+        let mut now = t0 + 15 * SEC;
+        while now < due {
+            retry.ask(now);
+            assert_eq!(retry.due, Some(due), "asking moved the schedule");
+            if retry.next().unwrap() <= now {
+                attempts.push(now);
+                retry.failed(now);
+                assert_eq!(retry.due, Some(due), "an extra attempt moved it");
+            }
+            now += Duration::from_millis(100);
+        }
+        assert_eq!(attempts, [20, 25, 30].map(|s| t0 + s * SEC));
+        // The schedule then carries on from the step it had reached.
+        retry.failed(due);
+        assert_eq!(retry.due, Some(due + 40 * SEC));
+    }
+
+    #[test]
+    fn asking_is_immediate_once_the_gap_has_passed() {
+        let t0 = Instant::now();
+        let mut retry = retry_after_first_failure(t0);
+        for s in [5, 15, 35, 75] {
+            retry.failed(t0 + s * SEC);
+        }
+        let now = t0 + 90 * SEC;
+        assert!(retry.next().unwrap() > now);
+        retry.ask(now);
+        assert_eq!(retry.next(), Some(now));
+    }
+
+    #[test]
+    fn asking_does_nothing_when_not_looking() {
+        let mut retry = Retry::new(&RETRY_DELAYS, LOOK_NOW_GAP);
+        retry.ask(Instant::now());
+        assert_eq!(retry.next(), None);
+    }
+
+    /// A light that is off until `present` is set; counts the attempts.
+    #[derive(Clone, Default)]
+    struct Absent {
+        present: Arc<std::sync::atomic::AtomicBool>,
+        attempts: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl Absent {
+        fn attempts(&self) -> u32 {
+            self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Connector for Absent {
+        fn reconnect(&mut self, p: &mut dyn FnMut(&str)) -> Option<Link> {
+            self.connect(None, p).ok()
+        }
+        fn detect(&mut self, _: &mut dyn FnMut(&str)) -> Result<DetectedState> {
+            Ok(DetectedState::NotFound)
+        }
+        fn wifi_creds(&mut self) -> Result<Option<WifiCreds>> {
+            Ok(None)
+        }
+        fn provision(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<ProvisionOutcome> {
+            Err(Error::Provision("not in tests".into()))
+        }
+        fn connect(&mut self, _: Option<Ipv4Addr>, p: &mut dyn FnMut(&str)) -> Result<Link> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.attempts.fetch_add(1, SeqCst);
+            if !self.present.load(SeqCst) {
+                return Err(Error::NotFound);
+            }
+            TestConnector(yeelight_core::MockBulb::new()).connect(None, p)
+        }
+        fn wait_and_connect(&mut self, p: &mut dyn FnMut(&str)) -> Result<Link> {
+            self.connect(None, p)
+        }
+    }
+
+    fn spawn_absent(light: &Absent, delay: Duration, gap: Duration) -> WorkerHandle {
+        spawn_with(
+            Box::new(light.clone()),
+            Waker::default(),
+            BUDGET_PER_MINUTE,
+            Retry::new(&[delay], gap),
+        )
+    }
+
+    fn wait_for(handle: &WorkerHandle, what: &str, is: impl Fn(&Event) -> bool) {
+        let deadline = Instant::now() + 5 * SEC;
+        while !handle
+            .wait_event(Duration::from_millis(20))
+            .is_some_and(|e| is(&e))
+        {
+            assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        }
+    }
+
+    fn not_found(e: &Event) -> bool {
+        matches!(e, Event::Setup(Stage::NotFound { .. }))
+    }
+
+    fn is_connected(e: &Event) -> bool {
+        matches!(e, Event::Connected { .. })
+    }
+
+    #[test]
+    fn a_missing_light_is_found_without_being_asked() {
+        let light = Absent::default();
+        let handle = spawn_absent(&light, Duration::from_millis(50), LOOK_NOW_GAP);
+        wait_for(&handle, "not found", not_found);
+        light
+            .present
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        wait_for(&handle, "connected", is_connected);
+    }
+
+    #[test]
+    fn looking_at_the_window_tries_at_once() {
+        let light = Absent::default();
+        // The schedule alone would take a minute.
+        let mut handle = spawn_absent(&light, 60 * SEC, Duration::ZERO);
+        wait_for(&handle, "not found", not_found);
+        light
+            .present
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.send(Command::LookNow);
+        wait_for(&handle, "connected", is_connected);
+    }
+
+    #[test]
+    fn a_flood_of_requests_neither_floods_nor_starves_the_light() {
+        let light = Absent::default();
+        let mut handle = spawn_absent(&light, Duration::from_millis(400), 60 * SEC);
+        wait_for(&handle, "not found", not_found);
+        assert_eq!(light.attempts(), 1);
+        // Far more often than the schedule, for longer than its delay.
+        let start = Instant::now();
+        while start.elapsed() < SEC {
+            handle.send(Command::LookNow);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let extra = light.attempts() - 1;
+        assert!((1..=2).contains(&extra), "{extra} attempts");
     }
 }

@@ -106,6 +106,8 @@ pub struct Studio {
     pub hex_invalid: bool,
     pub quit: bool,
     pub window_size: Option<egui::Vec2>,
+    /// Whether the window had focus last frame; `None` before its first.
+    had_focus: Option<bool>,
     tray_shown: Option<LightState>,
 
     /// Screenshots pin the flow's phase so the image is repeatable.
@@ -159,6 +161,7 @@ impl Studio {
             hex_invalid: false,
             quit: false,
             window_size: None,
+            had_focus: None,
             tray_shown: None,
             pinned_flow_phase: None,
             clock: None,
@@ -489,6 +492,23 @@ impl Studio {
         });
     }
 
+    /// The user has turned to the window: if the light is gone, look for it
+    /// now. The worker limits how often, and its own retries are unaffected.
+    pub fn look_now(&mut self) {
+        if !self.connected() {
+            self.worker.send(Command::LookNow);
+        }
+    }
+
+    /// Called every frame: a new window, or one gaining focus, looks for a
+    /// missing light.
+    pub fn note_focus(&mut self, focused: bool) {
+        let before = self.had_focus.replace(focused);
+        if before.is_none() || (focused && before == Some(false)) {
+            self.look_now();
+        }
+    }
+
     pub fn connect_again(&mut self) {
         self.worker.send(Command::Connect);
     }
@@ -660,9 +680,11 @@ impl Studio {
         self.field_target = Some((target, on));
     }
 
-    /// Forget the field's motion (a new window starts settled).
-    pub fn reset_field(&mut self) {
+    /// Forget what belonged to the last window: the field's motion (a new
+    /// window starts settled) and its focus.
+    pub fn window_opening(&mut self) {
         self.field_target = None;
+        self.had_focus = None;
     }
 
     // -----------------------------------------------------------------------
@@ -817,5 +839,31 @@ mod tests {
             matches!(s.conn, Conn::Setup(Stage::NeedsWifi { .. }))
         });
         assert!(!studio.toggle_on_connect);
+    }
+
+    /// Requests to look for the light sent to the worker while `f` runs.
+    fn looks(studio: &mut Studio, f: impl FnOnce(&mut Studio)) -> u64 {
+        let before = studio.worker.send(Command::LookNow);
+        f(studio);
+        studio.worker.send(Command::LookNow) - before - 1
+    }
+
+    #[test]
+    fn turning_to_the_window_looks_for_a_missing_light() {
+        let mut studio = studio(Scenario::Setup);
+        assert_eq!(looks(&mut studio, |s| s.note_focus(false)), 1, "new window");
+        assert_eq!(looks(&mut studio, |s| s.note_focus(false)), 0);
+        assert_eq!(looks(&mut studio, |s| s.note_focus(true)), 1, "focus");
+        assert_eq!(looks(&mut studio, |s| s.note_focus(true)), 0, "repaint");
+        assert_eq!(looks(&mut studio, |s| s.note_focus(false)), 0, "blur");
+        studio.window_opening();
+        assert_eq!(looks(&mut studio, |s| s.note_focus(true)), 1, "reopened");
+    }
+
+    #[test]
+    fn focus_leaves_a_connected_light_alone() {
+        let mut studio = studio(Scenario::Connected);
+        pump_until(&mut studio, "connection", Studio::connected);
+        assert_eq!(looks(&mut studio, |s| s.note_focus(true)), 0);
     }
 }

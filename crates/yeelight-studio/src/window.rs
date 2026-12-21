@@ -44,7 +44,7 @@ pub fn run(studio: &mut Studio, waker: &Waker, script: Option<&mut Script>) -> e
         viewport,
         ..Default::default()
     };
-    studio.reset_field();
+    studio.window_opening();
     let result = eframe::run_native(
         "yeelight-studio",
         options,
@@ -120,6 +120,7 @@ impl eframe::App for WindowApp<'_> {
         for request in studio.drain_tray() {
             match request {
                 TrayEvent::ShowWindow => {
+                    studio.look_now();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -141,6 +142,8 @@ impl eframe::App for WindowApp<'_> {
         if ctx.input(|i| i.viewport().close_requested()) && studio.tray.is_none() {
             studio.quit = true;
         }
+
+        studio.note_focus(ctx.input(|i| i.focused));
 
         if let Some(script) = &mut self.script {
             script.step(ctx, studio, &mut self.keyboard_nav);
