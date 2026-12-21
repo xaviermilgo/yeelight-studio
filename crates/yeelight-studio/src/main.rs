@@ -6,6 +6,7 @@
 //! yeelight-studio --demo-setup       the same, starting with the setup sequence
 //! yeelight-studio --screenshot DIR   save the review screenshots into DIR and exit
 //! yeelight-studio --reduced-motion   no easing or bloom (also YEELIGHT_REDUCED_MOTION=1)
+//! yeelight-studio --no-menu-entry    do not add the app to the applications menu
 //! ```
 //!
 //! Owner: `feat/ui` (the tray is spawned here and its handle passed to the
@@ -13,6 +14,7 @@
 
 mod app;
 mod contrast;
+mod desktop_entry;
 mod field;
 mod mock;
 mod model;
@@ -36,17 +38,20 @@ use crate::worker::{Connector, LanConnector, Waker};
 
 const USAGE: &str = "\
 Usage: yeelight-studio [--demo | --demo-setup | --screenshot DIR] [--reduced-motion]
+                       [--no-menu-entry]
 
   --demo             run against a light that lives in memory (no network)
   --demo-setup       as --demo, starting with the setup sequence
   --screenshot DIR   save one PNG per review state into DIR, then exit
-  --reduced-motion   change colours instantly (or set YEELIGHT_REDUCED_MOTION=1)";
+  --reduced-motion   change colours instantly (or set YEELIGHT_REDUCED_MOTION=1)
+  --no-menu-entry    do not add the app to the applications menu";
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     demo: Option<Scenario>,
     screenshot: Option<PathBuf>,
     reduced_motion: bool,
+    no_menu_entry: bool,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -57,6 +62,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--demo" => out.demo = Some(Scenario::Connected),
             "--demo-setup" => out.demo = Some(Scenario::Setup),
             "--reduced-motion" => out.reduced_motion = true,
+            "--no-menu-entry" => out.no_menu_entry = true,
             "--screenshot" => {
                 let dir = args
                     .next()
@@ -103,6 +109,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+
+    if args.demo.is_none() && !args.no_menu_entry {
+        desktop_entry::ensure();
     }
 
     match run_studio(&args) {
@@ -176,5 +186,6 @@ mod tests {
         assert!(parse(&["--screenshot"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["--reduced-motion"]).unwrap().reduced_motion);
+        assert!(parse(&["--no-menu-entry"]).unwrap().no_menu_entry);
     }
 }
