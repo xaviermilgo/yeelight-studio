@@ -123,6 +123,13 @@ impl eframe::App for WindowApp<'_> {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    // Wayland has no way to take focus; there the most a
+                    // window can do is ask the compositor for attention.
+                    if !ctx.input(|i| i.focused) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                    }
                 }
                 TrayEvent::Quit => {
                     studio.quit = true;
