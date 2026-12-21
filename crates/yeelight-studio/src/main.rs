@@ -6,7 +6,12 @@
 //! yeelight-studio --demo-setup       the same, starting with the setup sequence
 //! yeelight-studio --screenshot DIR   save the review screenshots into DIR and exit
 //! yeelight-studio --reduced-motion   no easing or bloom (also YEELIGHT_REDUCED_MOTION=1)
+//! yeelight-studio --toggle           turn the light on or off
+//! yeelight-studio --quit             quit the running studio
 //! ```
+//!
+//! Only one studio runs at a time: a second launch passes its request to the
+//! first and exits (see `instance.rs`).
 //!
 //! Owner: `feat/ui` (the tray is spawned here and its handle passed to the
 //! studio, so `feat/tray` never edits this file).
@@ -14,6 +19,7 @@
 mod app;
 mod contrast;
 mod field;
+mod instance;
 mod mock;
 mod model;
 mod screenshot;
@@ -26,27 +32,35 @@ mod worker;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use yeelight_core::Preferences;
 
 use crate::app::Studio;
+use crate::instance::{Claim, Command, Primary};
 use crate::mock::{DemoConnector, Scenario};
+use crate::tray::TrayEvent;
 use crate::worker::{Connector, LanConnector, Waker};
 
 const USAGE: &str = "\
 Usage: yeelight-studio [--demo | --demo-setup | --screenshot DIR] [--reduced-motion]
+                       [--toggle | --quit]
 
   --demo             run against a light that lives in memory (no network)
   --demo-setup       as --demo, starting with the setup sequence
   --screenshot DIR   save one PNG per review state into DIR, then exit
-  --reduced-motion   change colours instantly (or set YEELIGHT_REDUCED_MOTION=1)";
+  --reduced-motion   change colours instantly (or set YEELIGHT_REDUCED_MOTION=1)
+  --toggle           turn the light on or off, starting the app if needed
+  --quit             quit the app if it is running";
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     demo: Option<Scenario>,
     screenshot: Option<PathBuf>,
     reduced_motion: bool,
+    /// What to ask of a studio that is already running (default: show).
+    command: Option<Command>,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -57,6 +71,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--demo" => out.demo = Some(Scenario::Connected),
             "--demo-setup" => out.demo = Some(Scenario::Setup),
             "--reduced-motion" => out.reduced_motion = true,
+            "--toggle" | "--quit" => {
+                let command = if arg == "--quit" {
+                    Command::Quit
+                } else {
+                    Command::Toggle
+                };
+                if out.command.replace(command).is_some_and(|c| c != command) {
+                    return Err("--toggle and --quit cannot be combined".to_owned());
+                }
+            }
             "--screenshot" => {
                 let dir = args
                     .next()
@@ -105,7 +129,12 @@ fn main() -> ExitCode {
         };
     }
 
-    match run_studio(&args) {
+    let instance = match claim_instance(&args) {
+        Ok(instance) => instance,
+        Err(code) => return code,
+    };
+
+    match run_studio(&args, instance) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("yeelight-studio: {e}");
@@ -114,9 +143,54 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_studio(args: &Args) -> eframe::Result {
+/// Become the running studio, or pass the request to the one there is and
+/// return the code to exit with. `Ok(None)`: carry on without the check,
+/// because a studio that may run twice beats one that will not start.
+fn claim_instance(args: &Args) -> Result<Option<Primary>, ExitCode> {
+    let command = args.command.unwrap_or(Command::Show);
+    let claim =
+        instance::socket_path(args.demo.is_some()).and_then(|path| instance::claim(&path, command));
+    match claim {
+        Ok(Claim::Primary(primary)) => Ok(Some(primary)),
+        Ok(Claim::Accepted) => {
+            eprintln!("{}", command.accepted());
+            Err(ExitCode::SUCCESS)
+        }
+        Ok(Claim::NothingToQuit) => {
+            eprintln!("Yeelight Studio is not running; nothing to quit.");
+            Err(ExitCode::SUCCESS)
+        }
+        Ok(Claim::Unanswered(e)) => {
+            eprintln!("Yeelight Studio is already running but did not respond: {e}.");
+            Err(ExitCode::FAILURE)
+        }
+        Err(e) if command == Command::Quit => {
+            eprintln!("yeelight-studio: could not look for a running studio: {e}");
+            Err(ExitCode::FAILURE)
+        }
+        Err(e) => {
+            log::warn!("cannot tell whether the studio is already running: {e}");
+            Ok(None)
+        }
+    }
+}
+
+fn run_studio(args: &Args, mut instance: Option<Primary>) -> eframe::Result {
     let reduced_motion = args.reduced_motion || reduced_motion_from_env();
     let waker = Waker::default();
+
+    let (requests, remote) = mpsc::channel();
+    if let Some(primary) = &mut instance {
+        let waker = waker.clone();
+        let listening = primary.listen(move |command| {
+            let _ = requests.send(TrayEvent::from(command));
+            waker.wake();
+        });
+        if let Err(e) = listening {
+            log::warn!("cannot listen for later launches: {e}");
+            instance = None;
+        }
+    }
 
     let connector: Box<dyn Connector> = match args.demo {
         Some(scenario) => Box::new(DemoConnector::new(scenario, Duration::from_millis(90))),
@@ -142,6 +216,8 @@ fn run_studio(args: &Args) -> eframe::Result {
         move || waker.wake()
     });
     let mut studio = Studio::new(worker, tray, prefs, persist, reduced_motion);
+    studio.remote = Some(remote);
+    studio.toggle_on_connect = args.command == Some(Command::Toggle);
 
     loop {
         window::run(&mut studio, &waker, None)?;
@@ -154,6 +230,9 @@ fn run_studio(args: &Args) -> eframe::Result {
         }
         log::info!("opening the window again");
     }
+    // Before the tray and worker wind down, so a launch from here on starts
+    // afresh instead of talking to a studio that is leaving.
+    drop(instance);
     Ok(())
 }
 
@@ -176,5 +255,11 @@ mod tests {
         assert!(parse(&["--screenshot"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["--reduced-motion"]).unwrap().reduced_motion);
+        assert_eq!(
+            parse(&["--demo", "--toggle"]).unwrap().command,
+            Some(Command::Toggle)
+        );
+        assert_eq!(parse(&["--quit"]).unwrap().command, Some(Command::Quit));
+        assert!(parse(&["--toggle", "--quit"]).is_err());
     }
 }
