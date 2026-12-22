@@ -44,6 +44,9 @@ impl LightBackend for SlowMock {
         self.wait();
         self.bulb.state()
     }
+    fn pushed(&mut self) -> Result<Option<LightState>> {
+        self.bulb.pushed()
+    }
     fn set_power(&mut self, on: bool) -> Result<()> {
         self.wait();
         self.bulb.set_power(on)
@@ -154,30 +157,24 @@ impl DemoConnector {
 }
 
 impl Connector for DemoConnector {
-    fn reconnect(&mut self, progress: &mut dyn FnMut(&str)) -> Option<Link> {
+    fn reconnect(&mut self, progress: &mut dyn FnMut(&str)) -> Option<Result<Link>> {
         match self.scenario {
             Scenario::Connected => {
                 progress("Demo mode: using a light that lives in memory.");
                 self.pause(300);
-                Some(self.link())
+                Some(Ok(self.link()))
             }
             Scenario::Setup => None,
         }
     }
 
-    fn detect(&mut self, progress: &mut dyn FnMut(&str)) -> Result<DetectedState> {
-        progress("Searching the local network.");
-        self.pause(900);
-        if self.provisioned || self.scenario == Scenario::Connected {
-            let (_, info, _) = self.link();
-            return Ok(DetectedState::Connected(info));
-        }
+    fn detect(&mut self, progress: &mut dyn FnMut(&str)) -> DetectedState {
         progress("Nothing on the network; scanning for the light's own network.");
         self.pause(900);
         progress(&format!("Found {DEMO_PAIRING_NETWORK}."));
-        Ok(DetectedState::ApMode {
+        DetectedState::ApMode {
             ssid: DEMO_PAIRING_NETWORK.to_owned(),
-        })
+        }
     }
 
     fn wifi_creds(&mut self) -> Result<Option<WifiCreds>> {
@@ -216,10 +213,14 @@ impl Connector for DemoConnector {
         })
     }
 
-    fn connect(&mut self, _ip: Option<Ipv4Addr>, progress: &mut dyn FnMut(&str)) -> Result<Link> {
-        progress("Connecting.");
-        self.pause(400);
-        Ok(self.link())
+    fn connect(&mut self, progress: &mut dyn FnMut(&str)) -> Result<Link> {
+        progress("Searching the local network.");
+        self.pause(900);
+        if self.provisioned || self.scenario == Scenario::Connected {
+            Ok(self.link())
+        } else {
+            Err(Error::NotFound)
+        }
     }
 
     fn wait_and_connect(&mut self, progress: &mut dyn FnMut(&str)) -> Result<Link> {
@@ -227,7 +228,7 @@ impl Connector for DemoConnector {
             progress(&format!("Waiting for the light to join the network ({n})."));
             self.pause(900);
         }
-        self.connect(None, progress)
+        self.connect(progress)
     }
 
     fn time_of_day(&self) -> NaiveTime {

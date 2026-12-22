@@ -19,5 +19,9 @@ cbc.workspace = true
 dirs.workspace = true
 log.workspace = true
 
+[features]
+# A scripted bulb on loopback, for the tests of dependent crates.
+fake-bulb = []
+
 [lints]
 workspace = true

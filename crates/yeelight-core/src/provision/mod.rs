@@ -20,9 +20,8 @@ use std::time::Duration;
 
 use crate::backend::LightBackend;
 use crate::config::Config;
-use crate::discovery;
 use crate::lan::LanBulb;
-use crate::types::{BulbInfo, Error, LightState, Power, Result};
+use crate::types::{Error, LightState, Power, Result};
 
 /// Attempts made by [`wait_and_connect`] before giving up.
 pub const WAIT_TRIES: u32 = 10;
@@ -35,13 +34,11 @@ pub const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(180);
 /// Pause after joining the bulb's AP, for DHCP to settle.
 const AP_SETTLE_DELAY: Duration = Duration::from_secs(3);
 
-/// Where the bulb is, as far as we can tell.
+/// Where a bulb that is not on the LAN is, as far as we can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectedState {
-    /// Found on the LAN (by [`crate::discovery::discover`]).
-    Connected(BulbInfo),
-    /// Not on the LAN, but its pairing access point (`yeelink-light-*`) is
-    /// visible: it needs provisioning.
+    /// Its pairing access point (`yeelink-light-*`) is visible: it needs
+    /// provisioning.
     ApMode { ssid: String },
     /// Not found anywhere, but an IP is saved from a previous session (bulb
     /// off, or on another network).
@@ -76,7 +73,6 @@ pub struct ProvisionOutcome {
 // ---------------------------------------------------------------------------
 
 trait System: Send + Sync + 'static {
-    fn discover(&self) -> Result<Option<BulbInfo>>;
     fn saved_ip(&self) -> Option<Ipv4Addr>;
     fn find_bulb_ap(&self) -> Result<Option<String>>;
     fn current_ssid(&self) -> Result<Option<String>>;
@@ -99,9 +95,6 @@ trait System: Send + Sync + 'static {
 struct Host;
 
 impl System for Host {
-    fn discover(&self) -> Result<Option<BulbInfo>> {
-        discovery::discover(discovery::DEFAULT_TIMEOUT)
-    }
     fn saved_ip(&self) -> Option<Ipv4Addr> {
         Config::load().ip
     }
@@ -144,22 +137,17 @@ impl System for Host {
 // Detection and credentials
 // ---------------------------------------------------------------------------
 
-/// Classify the bulb: LAN discovery first, then a Wi-Fi scan for its pairing
-/// AP, then the saved IP. Errors only when discovery itself errors; a
-/// missing `nmcli` is reported through `progress` and the AP check skipped.
-pub fn detect_state(progress: &mut dyn FnMut(&str)) -> Result<DetectedState> {
+/// Classify a bulb that LAN discovery did not find: a Wi-Fi scan for its
+/// pairing AP, then the saved IP. A missing `nmcli` is reported through
+/// `progress` and the AP check skipped.
+pub fn detect_state(progress: &mut dyn FnMut(&str)) -> DetectedState {
     detect_state_with(&Host, progress)
 }
 
-fn detect_state_with(sys: &dyn System, progress: &mut dyn FnMut(&str)) -> Result<DetectedState> {
-    progress("Looking for the bulb on the local network…");
-    if let Some(info) = sys.discover()? {
-        return Ok(DetectedState::Connected(info));
-    }
-
+fn detect_state_with(sys: &dyn System, progress: &mut dyn FnMut(&str)) -> DetectedState {
     progress("Not on the network. Scanning Wi-Fi for the bulb's setup network…");
     match sys.find_bulb_ap() {
-        Ok(Some(ssid)) => return Ok(DetectedState::ApMode { ssid }),
+        Ok(Some(ssid)) => return DetectedState::ApMode { ssid },
         Ok(None) => {}
         Err(e) => {
             log::warn!("Wi-Fi scan skipped: {e}");
@@ -167,12 +155,11 @@ fn detect_state_with(sys: &dyn System, progress: &mut dyn FnMut(&str)) -> Result
         }
     }
 
-    // discover() already probes the saved IP, so reaching here means it is
-    // not answering.
-    Ok(match sys.saved_ip() {
+    // Discovery already tried the saved IP, so it is not answering.
+    match sys.saved_ip() {
         Some(ip) => DetectedState::Lost { ip },
         None => DetectedState::NotFound,
-    })
+    }
 }
 
 /// The SSID and saved password of the Wi-Fi this machine is connected to.
@@ -409,11 +396,13 @@ impl<S: System> Drop for RestoreGuard<S> {
 /// there directly; with `None`, discover first. Errors with
 /// [`crate::Error::NotFound`] when discovery fails, or the read's error
 /// (for example LAN control still disabled).
+///
+/// Costs the bulb one TCP connection at most, whatever happens.
 pub fn connect_and_verify(
     ip: Option<Ipv4Addr>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(LanBulb, LightState)> {
-    let mut bulb = match ip {
+    let bulb = match ip {
         Some(ip) => {
             progress(&format!("Connecting to the bulb at {ip}…"));
             LanBulb::connect(ip)?
@@ -425,6 +414,10 @@ pub fn connect_and_verify(
             bulb
         }
     };
+    verify(bulb, progress)
+}
+
+fn verify(mut bulb: LanBulb, progress: &mut dyn FnMut(&str)) -> Result<(LanBulb, LightState)> {
     let state = bulb.state()?;
     if !state.is_known() {
         return Err(Error::Protocol(
@@ -445,28 +438,33 @@ fn describe(state: &LightState) -> String {
     }
 }
 
-/// After [`provision`]: poll discovery up to [`WAIT_TRIES`] times,
-/// [`WAIT_DELAY`] apart, until the bulb rejoins the LAN, then
-/// [`connect_and_verify`] it. [`crate::Error::NotFound`] if it never appears.
+/// After [`provision`]: look for the bulb up to [`WAIT_TRIES`] times,
+/// [`WAIT_DELAY`] apart, until it rejoins the LAN, then verify it as
+/// [`connect_and_verify`] does. [`crate::Error::NotFound`] if it never
+/// appears.
 pub fn wait_and_connect(progress: &mut dyn FnMut(&str)) -> Result<(LanBulb, LightState)> {
-    let info = wait_for_bulb(&Host, progress, WAIT_TRIES, WAIT_DELAY)?;
-    connect_and_verify(Some(info.ip), progress)
+    let bulb = wait_for_bulb(
+        &Host,
+        LanBulb::discover_and_connect,
+        progress,
+        WAIT_TRIES,
+        WAIT_DELAY,
+    )?;
+    progress(&format!("Found “{}” at {}.", bulb.info().name, bulb.ip()));
+    verify(bulb, progress)
 }
 
-fn wait_for_bulb(
+fn wait_for_bulb<T>(
     sys: &dyn System,
+    mut find: impl FnMut() -> Result<T>,
     progress: &mut dyn FnMut(&str),
     tries: u32,
     delay: Duration,
-) -> Result<BulbInfo> {
+) -> Result<T> {
     progress("Waiting for the bulb to join the network…");
     for attempt in 1..=tries {
-        match sys.discover() {
-            Ok(Some(info)) => {
-                progress(&format!("Found “{}” at {}.", info.name, info.ip));
-                return Ok(info);
-            }
-            Ok(None) => progress(&format!("Not there yet ({attempt} of {tries})…")),
+        match find() {
+            Ok(found) => return Ok(found),
             // Joining and leaving networks can briefly break discovery.
             Err(e) => {
                 log::debug!("discovery attempt {attempt} failed: {e}");
@@ -488,7 +486,6 @@ mod tests {
     /// A scripted machine that records what was asked of it.
     #[derive(Default)]
     struct Fake {
-        discover: Mutex<Vec<Result<Option<BulbInfo>>>>,
         saved_ip: Option<Ipv4Addr>,
         bulb_ap: Mutex<Option<Result<Option<String>>>>,
         current_ssid: Option<String>,
@@ -509,14 +506,6 @@ mod tests {
         }
     }
 
-    fn bulb(last: u8) -> BulbInfo {
-        BulbInfo {
-            ip: Ipv4Addr::new(10, 0, 0, last),
-            name: "Desk".into(),
-            model: "color".into(),
-        }
-    }
-
     impl Fake {
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
@@ -527,15 +516,6 @@ mod tests {
     }
 
     impl System for Fake {
-        fn discover(&self) -> Result<Option<BulbInfo>> {
-            self.record("discover".into());
-            let mut queue = self.discover.lock().unwrap();
-            if queue.is_empty() {
-                Ok(None)
-            } else {
-                queue.remove(0)
-            }
-        }
         fn saved_ip(&self) -> Option<Ipv4Addr> {
             self.saved_ip
         }
@@ -600,17 +580,6 @@ mod tests {
     // -- detect_state --------------------------------------------------------
 
     #[test]
-    fn detect_connected_skips_wifi_scan() {
-        let fake = Fake {
-            discover: Mutex::new(vec![Ok(Some(bulb(5)))]),
-            ..Default::default()
-        };
-        let state = detect_state_with(&fake, &mut |_| {}).unwrap();
-        assert_eq!(state, DetectedState::Connected(bulb(5)));
-        assert_eq!(fake.calls(), ["discover"]);
-    }
-
-    #[test]
     fn detect_ap_mode_beats_saved_ip() {
         let fake = Fake {
             bulb_ap: Mutex::new(Some(Ok(Some("yeelink-light-color1_miapabcd".into())))),
@@ -618,7 +587,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            detect_state_with(&fake, &mut |_| {}).unwrap(),
+            detect_state_with(&fake, &mut |_| {}),
             DetectedState::ApMode {
                 ssid: "yeelink-light-color1_miapabcd".into()
             }
@@ -632,13 +601,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            detect_state_with(&lost, &mut |_| {}).unwrap(),
+            detect_state_with(&lost, &mut |_| {}),
             DetectedState::Lost {
                 ip: Ipv4Addr::new(10, 0, 0, 9)
             }
         );
         assert_eq!(
-            detect_state_with(&Fake::default(), &mut |_| {}).unwrap(),
+            detect_state_with(&Fake::default(), &mut |_| {}),
             DetectedState::NotFound
         );
     }
@@ -651,7 +620,7 @@ mod tests {
             ..Default::default()
         };
         let mut lines = Vec::new();
-        let state = detect_state_with(&fake, &mut |l| lines.push(l.to_owned())).unwrap();
+        let state = detect_state_with(&fake, &mut |l| lines.push(l.to_owned()));
         assert_eq!(
             state,
             DetectedState::Lost {
@@ -659,15 +628,6 @@ mod tests {
             }
         );
         assert!(lines.iter().any(|l| l.contains("nmcli")), "{lines:?}");
-    }
-
-    #[test]
-    fn detect_propagates_discovery_errors() {
-        let fake = Fake {
-            discover: Mutex::new(vec![Err(Error::NotFound)]),
-            ..Default::default()
-        };
-        assert!(detect_state_with(&fake, &mut |_| {}).is_err());
     }
 
     // -- current_wifi_creds --------------------------------------------------
@@ -804,9 +764,6 @@ mod tests {
     fn provision_restores_wifi_when_a_step_panics() {
         struct Panicky(Fake);
         impl System for Panicky {
-            fn discover(&self) -> Result<Option<BulbInfo>> {
-                self.0.discover()
-            }
             fn saved_ip(&self) -> Option<Ipv4Addr> {
                 None
             }
@@ -922,25 +879,22 @@ mod tests {
 
     #[test]
     fn wait_finds_bulb_after_retries() {
-        let fake = Fake {
-            discover: Mutex::new(vec![Ok(None), Err(Error::NotFound), Ok(Some(bulb(7)))]),
-            ..Default::default()
-        };
-        let mut lines = Vec::new();
-        let info =
-            wait_for_bulb(&fake, &mut |l| lines.push(l.to_owned()), 10, Duration::ZERO).unwrap();
-        assert_eq!(info, bulb(7));
-        assert_eq!(fake.calls().len(), 3);
-        assert!(lines.last().unwrap().contains("10.0.0.7"));
+        let mut results = vec![Err(Error::NotFound), Err(command_error()), Ok(7)].into_iter();
+        let find = || results.next().unwrap();
+        let found = wait_for_bulb(&Fake::default(), find, &mut |_| {}, 10, Duration::ZERO);
+        assert_eq!(found.unwrap(), 7);
+        assert_eq!(results.count(), 0);
     }
 
     #[test]
     fn wait_gives_up() {
-        let fake = Fake::default();
-        assert!(matches!(
-            wait_for_bulb(&fake, &mut |_| {}, 4, Duration::ZERO),
+        let mut tries = 0;
+        let find = || -> Result<()> {
+            tries += 1;
             Err(Error::NotFound)
-        ));
-        assert_eq!(fake.calls().len(), 4);
+        };
+        let found = wait_for_bulb(&Fake::default(), find, &mut |_| {}, 4, Duration::ZERO);
+        assert!(matches!(found, Err(Error::NotFound)));
+        assert_eq!(tries, 4);
     }
 }

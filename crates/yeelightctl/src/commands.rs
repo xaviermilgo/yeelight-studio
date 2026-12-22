@@ -488,6 +488,9 @@ mod tests {
             fn state(&mut self) -> yeelight_core::Result<LightState> {
                 self.0.state()
             }
+            fn pushed(&mut self) -> yeelight_core::Result<Option<LightState>> {
+                self.0.pushed()
+            }
             fn set_power(&mut self, on: bool) -> yeelight_core::Result<()> {
                 self.0.set_power(on)
             }

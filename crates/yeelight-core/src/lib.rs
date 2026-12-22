@@ -20,6 +20,8 @@ pub mod circadian;
 pub mod color;
 pub mod config;
 pub mod discovery;
+#[cfg(any(test, feature = "fake-bulb"))]
+pub mod fake;
 pub mod flow;
 pub mod lan;
 pub mod moods;

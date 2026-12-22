@@ -3,6 +3,7 @@
 //!
 //! Owner: complete in the skeleton (no feature branch).
 
+use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 
 use crate::flow::Flow;
@@ -25,6 +26,15 @@ use crate::types::{
 pub trait LightBackend: Send {
     /// Read the current state from the light.
     fn state(&mut self) -> Result<LightState>;
+
+    /// What the light has announced by itself since the last call or
+    /// [`state`](Self::state) read: the whole state with the changes in it,
+    /// or `None` if nothing changed. Never sends anything and never waits.
+    ///
+    /// `Err` once when the light turns out to have hung up; the next
+    /// command or read reconnects. Announcements start after the first
+    /// `state` read on a connection.
+    fn pushed(&mut self) -> Result<Option<LightState>>;
 
     fn set_power(&mut self, on: bool) -> Result<()>;
 
@@ -67,6 +77,9 @@ pub trait LightBackend: Send {
 impl<B: LightBackend + ?Sized> LightBackend for Box<B> {
     fn state(&mut self) -> Result<LightState> {
         (**self).state()
+    }
+    fn pushed(&mut self) -> Result<Option<LightState>> {
+        (**self).pushed()
     }
     fn set_power(&mut self, on: bool) -> Result<()> {
         (**self).set_power(on)
@@ -121,6 +134,8 @@ pub struct MockBulb {
     /// When true, every method fails with `Error::Unreachable(ip)` and
     /// nothing changes (the failed call is still recorded).
     pub unreachable: bool,
+    /// Changes made by someone else, announced one per `pushed()` call.
+    pub announce: VecDeque<LightState>,
     pub ip: Ipv4Addr,
 }
 
@@ -136,6 +151,7 @@ impl MockBulb {
             },
             calls: Vec::new(),
             unreachable: false,
+            announce: VecDeque::new(),
             ip: Ipv4Addr::LOCALHOST,
         }
     }
@@ -167,6 +183,15 @@ impl LightBackend for MockBulb {
     fn state(&mut self) -> Result<LightState> {
         self.record(MockCall::State)?;
         Ok(self.state.clone())
+    }
+
+    /// Not recorded in `calls`: it costs a light nothing.
+    fn pushed(&mut self) -> Result<Option<LightState>> {
+        let news = self.announce.pop_front();
+        if let Some(state) = &news {
+            self.state = state.clone();
+        }
+        Ok(news)
     }
 
     fn set_power(&mut self, on: bool) -> Result<()> {

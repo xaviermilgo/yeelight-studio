@@ -144,6 +144,12 @@ fn shots() -> Vec<Shot> {
             }
             s.conn = Conn::Setup(Stage::NotFound { last_seen: None });
         }),
+        shot("setup-not-answering", |s, _, _| {
+            s.conn = Conn::Setup(Stage::ConnectFailed(explain(
+                &Error::Io(std::io::ErrorKind::TimedOut.into()),
+                During::Connecting,
+            )));
+        }),
         shot("setup-wifi-step", |s, _, _| wifi_step(s)),
         shot("setup-error", |s, _, _| {
             s.pairing_network = Some(mock::DEMO_PAIRING_NETWORK.to_owned());
@@ -359,7 +365,6 @@ impl Script {
                 }
             }
             Phase::Done => {
-                studio.quit = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
