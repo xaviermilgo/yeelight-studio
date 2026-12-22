@@ -22,5 +22,8 @@ log.workspace = true
 env_logger.workspace = true
 anyhow.workspace = true
 
+[dev-dependencies]
+yeelight-core = { workspace = true, features = ["fake-bulb"] }
+
 [lints]
 workspace = true

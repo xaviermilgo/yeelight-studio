@@ -39,6 +39,14 @@ const M_SEARCH: &str = "M-SEARCH * HTTP/1.1\r\n\
                         MAN: \"ssdp:discover\"\r\n\
                         ST: wifi_bulb\r\n\r\n";
 
+/// A bulb and, if finding it took a TCP connection, that connection, so the
+/// caller can use it instead of costing the bulb a second one.
+#[derive(Debug)]
+pub(crate) struct Found {
+    pub info: BulbInfo,
+    pub stream: Option<TcpStream>,
+}
+
 /// Run the three discovery layers. `timeout` bounds the SSDP wait; probe and
 /// scan use their own short timeouts, so the worst case is roughly
 /// `timeout + 1 s + a few seconds of scan`.
@@ -46,13 +54,36 @@ const M_SEARCH: &str = "M-SEARCH * HTTP/1.1\r\n\
 /// `Ok(None)` when nothing is found. `Err` only for local failures that make
 /// every layer impossible (for example, no IPv4 socket can be created).
 pub fn discover(timeout: Duration) -> Result<Option<BulbInfo>> {
-    // 1. SSDP. Stops at the first answer instead of waiting out `timeout`.
-    let ssdp_error = match ssdp_collect(SSDP_ADDR.into(), timeout, true) {
+    Ok(locate(timeout)?.map(|found| found.info))
+}
+
+/// [`discover`], keeping the connection.
+pub(crate) fn locate(timeout: Duration) -> Result<Option<Found>> {
+    // SSDP stops at the first answer instead of waiting out `timeout`.
+    let found = locate_with(
+        || ssdp_collect(SSDP_ADDR.into(), timeout, true),
+        Config::load().ip,
+        LAN_PORT,
+        scan_subnet,
+    )?;
+    if let Some(found) = &found {
+        remember_ip(found.info.ip);
+    }
+    Ok(found)
+}
+
+fn locate_with(
+    ssdp: impl FnOnce() -> Result<Vec<BulbInfo>>,
+    saved: Option<Ipv4Addr>,
+    port: u16,
+    scan: impl FnOnce() -> Option<(Ipv4Addr, TcpStream)>,
+) -> Result<Option<Found>> {
+    // 1. SSDP, which needs no connection.
+    let ssdp_error = match ssdp() {
         Ok(found) => {
             if let Some(info) = found.into_iter().next() {
                 log::info!("found {} ({}) via SSDP", info.ip, info.name);
-                remember_ip(info.ip);
-                return Ok(Some(info));
+                return Ok(Some(Found { info, stream: None }));
             }
             None
         }
@@ -64,19 +95,24 @@ pub fn discover(timeout: Duration) -> Result<Option<BulbInfo>> {
     };
 
     // 2. The saved address.
-    if let Some(ip) = Config::load().ip {
-        if probe(ip, STATE_PROBE_TIMEOUT) {
+    if let Some(ip) = saved {
+        if let Some(stream) = dial(SocketAddrV4::new(ip, port), STATE_PROBE_TIMEOUT) {
             log::info!("found {ip} at the saved address");
-            return Ok(Some(BulbInfo::unnamed(ip)));
+            return Ok(Some(Found {
+                info: BulbInfo::unnamed(ip),
+                stream: Some(stream),
+            }));
         }
         log::debug!("saved address {ip} does not answer");
     }
 
     // 3. Scan the local /24.
-    if let Some(ip) = scan_subnet() {
+    if let Some((ip, stream)) = scan() {
         log::info!("found {ip} by scanning the local subnet");
-        remember_ip(ip);
-        return Ok(Some(BulbInfo::unnamed(ip)));
+        return Ok(Some(Found {
+            info: BulbInfo::unnamed(ip),
+            stream: Some(stream),
+        }));
     }
 
     // Every layer came up empty. Only report an error when even the UDP
@@ -197,8 +233,9 @@ pub fn parse_ssdp_response(response: &str) -> Option<BulbInfo> {
     })
 }
 
-/// Layer 3 alone: the first host on the local /24 with port 55443 open.
-pub fn scan_subnet() -> Option<Ipv4Addr> {
+/// Layer 3 alone: the first host on the local /24 with port 55443 open, and
+/// the connection to it.
+fn scan_subnet() -> Option<(Ipv4Addr, TcpStream)> {
     let local = local_ipv4()?;
     let [a, b, c, _] = local.octets();
     let hosts: Vec<Ipv4Addr> = (1..=254)
@@ -216,7 +253,7 @@ fn scan_hosts(
     port: u16,
     timeout: Duration,
     workers: usize,
-) -> Option<Ipv4Addr> {
+) -> Option<(Ipv4Addr, TcpStream)> {
     let next = AtomicUsize::new(0);
     let done = AtomicBool::new(false);
     let hit = Mutex::new(None);
@@ -227,9 +264,9 @@ fn scan_hosts(
                     let Some(&ip) = hosts.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         break;
                     };
-                    if probe_addr(SocketAddrV4::new(ip, port), timeout) {
+                    if let Some(stream) = dial(SocketAddrV4::new(ip, port), timeout) {
                         let mut hit = hit.lock().unwrap_or_else(|e| e.into_inner());
-                        hit.get_or_insert(ip);
+                        hit.get_or_insert((ip, stream));
                         done.store(true, Ordering::Relaxed);
                     }
                 }
@@ -241,13 +278,11 @@ fn scan_hosts(
 
 /// True if a TCP connection to `ip:55443` succeeds within `timeout`.
 pub fn probe(ip: Ipv4Addr, timeout: Duration) -> bool {
-    probe_addr(SocketAddrV4::new(ip, LAN_PORT), timeout)
+    dial(SocketAddrV4::new(ip, LAN_PORT), timeout).is_some()
 }
 
-/// [`probe`] against an explicit address (the fake bulb in tests listens on
-/// an ephemeral port).
-pub(crate) fn probe_addr(addr: SocketAddrV4, timeout: Duration) -> bool {
-    TcpStream::connect_timeout(&addr.into(), timeout).is_ok()
+fn dial(addr: SocketAddrV4, timeout: Duration) -> Option<TcpStream> {
+    TcpStream::connect_timeout(&addr.into(), timeout).ok()
 }
 
 /// This machine's primary IPv4 address (the source address of the default
@@ -392,23 +427,43 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-        assert!(probe_addr(addr, Duration::from_secs(1)));
+        assert!(dial(addr, Duration::from_secs(1)).is_some());
 
         // Other loopback addresses refuse this port, so only 127.0.0.1 hits.
         let hosts: Vec<Ipv4Addr> = (2..=40)
             .map(|d| Ipv4Addr::new(127, 0, 0, d))
             .chain([Ipv4Addr::LOCALHOST])
             .collect();
-        assert_eq!(
-            scan_hosts(&hosts, port, Duration::from_millis(300), 8),
-            Some(Ipv4Addr::LOCALHOST)
-        );
+        let scan = |hosts: &[Ipv4Addr]| {
+            scan_hosts(hosts, port, Duration::from_millis(300), 8).map(|(ip, _)| ip)
+        };
+        assert_eq!(scan(&hosts), Some(Ipv4Addr::LOCALHOST));
         drop(listener);
-        assert!(!probe_addr(addr, Duration::from_millis(300)));
-        assert_eq!(
-            scan_hosts(&hosts, port, Duration::from_millis(300), 8),
-            None
-        );
-        assert_eq!(scan_hosts(&[], port, Duration::from_millis(300), 8), None);
+        assert!(dial(addr, Duration::from_millis(300)).is_none());
+        assert_eq!(scan(&hosts), None);
+        assert_eq!(scan(&[]), None);
+    }
+
+    #[test]
+    fn finding_a_bulb_costs_at_most_one_connection() {
+        let fake = crate::fake::FakeBulb::simple("on");
+        let ip = *fake.addr().ip();
+        let port = fake.addr().port();
+        let no_scan = || panic!("scanned although the bulb was found");
+
+        // SSDP's answer is enough by itself.
+        let ssdp = || Ok(vec![BulbInfo::unnamed(ip)]);
+        let found = locate_with(ssdp, Some(ip), port, no_scan).unwrap().unwrap();
+        assert!(found.stream.is_none());
+
+        // The saved address hands over the connection it was found with.
+        let quiet = || Ok(Vec::new());
+        let found = locate_with(quiet, Some(ip), port, no_scan)
+            .unwrap()
+            .unwrap();
+        assert!(found.stream.is_some());
+        // The accept count is the bulb's, which runs behind the client.
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(fake.accepted(), 1);
     }
 }

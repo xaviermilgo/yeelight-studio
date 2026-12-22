@@ -6,33 +6,33 @@
 //! `{"id":N,"method":"set_bright","params":[50,"smooth",600]}\r\n`, answered by
 //! `{"id":N,"result":["ok"]}` or `{"id":N,"error":{"code":-1,"message":"..."}}`
 //! (mapped to [`crate::Error::Bulb`]). The bulb also pushes unsolicited
-//! `{"method":"props",...}` notifications, which must be skipped while
-//! waiting for a reply. State reads use `get_prop` with
+//! `{"method":"props",...}` notifications on every open connection, with the
+//! properties that changed. State reads use `get_prop` with
 //! `power, bright, ct, rgb, hue, sat, color_mode, flowing, name`.
 //!
 //! Behaviour required by the contract:
 //! * Writes use the `"smooth"` effect with [`LanBulb::transition_ms`]
 //!   (default [`DEFAULT_TRANSITION_MS`]); `0` means `"sudden"`.
-//! * On an I/O failure, reconnect once and retry the command once.
+//! * One connection, kept open. An I/O failure on a connection that has
+//!   worked before means it went stale: reconnect once and retry the command
+//!   once. A connection that never carried a reply is not replaced, since a
+//!   second one would fare no better and the bulb has only four slots, which
+//!   it is slow to release.
 //! * A reply that is late by [`NUDGE_AFTER`] is prompted with [`NUDGE`].
-//! * `state()` fails fast for an unreachable bulb instead of waiting out the
-//!   socket timeout: with no open connection it first runs
-//!   [`crate::discovery::probe`] with [`STATE_PROBE_TIMEOUT`]; with an open
-//!   connection it sends `get_prop` on it with [`STATE_PROBE_TIMEOUT`] as
-//!   the reply deadline, and only probes if that fails. (Probing on every
-//!   poll costs the bulb one of its four connection slots each time, and
-//!   the bulb is slow to release them.)
+//! * After a `state()` read, changes the bulb announces are kept, wherever
+//!   they arrive between replies, and handed out by `pushed()`.
+//! * Connections are closed with a FIN, never a reset.
 //! * Setters turn the light on first when it is off (the bulb rejects them
 //!   otherwise), per the [`LightBackend`] contract.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
 use crate::backend::LightBackend;
-use crate::discovery::{self, probe_addr, remember_ip};
+use crate::discovery::{self, remember_ip};
 use crate::flow::Flow;
 use crate::types::{
     clamp_brightness, clamp_ct, BulbInfo, ColorMode, Error, LightState, Power, Result, Rgb,
@@ -49,7 +49,7 @@ pub const MIN_TRANSITION_MS: u32 = 30;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Read/write timeout for one request/response round trip.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(3);
-/// Reachability probe run before each `state()` read.
+/// Connect timeout for trying the saved address during discovery.
 pub const STATE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long to wait for a reply before sending [`NUDGE`]. A healthy bulb
@@ -64,6 +64,9 @@ const NUDGE_AFTER: Duration = Duration::from_millis(500);
 /// itself with `{"id":0,"error":{..."invalid command"}}`, which is skipped
 /// like any reply to another request.
 const NUDGE: &[u8] = b"\r\n";
+
+/// How long closing a connection waits for the bulb's own FIN.
+const CLOSE_WAIT: Duration = Duration::from_millis(200);
 
 /// Properties read by `state()`, in the order [`state_from_props`] expects.
 const STATE_PROPS: [&str; 9] = [
@@ -94,8 +97,12 @@ pub struct LanBulb {
     /// What we last learnt about the bulb, from replies and `props`
     /// notifications on the current connection. Reset on reconnect.
     known: Known,
-    /// Reply deadline for [`LanBulb::call`]: [`IO_TIMEOUT`], shortened in
-    /// tests.
+    /// The last `state()` reading on the current connection, in
+    /// [`STATE_PROPS`] order, kept current from notifications.
+    props: Option<Vec<Value>>,
+    /// `props` has changed since it was last handed out.
+    news: bool,
+    /// Reply deadline: [`IO_TIMEOUT`], shortened in tests.
     reply_timeout: Duration,
 }
 
@@ -141,25 +148,48 @@ impl LanBulb {
     /// keeping the discovered name/model in [`LanBulb::info`].
     /// `Err(Error::NotFound)` when discovery finds nothing.
     pub fn discover_and_connect() -> Result<LanBulb> {
-        let info = discovery::discover(discovery::DEFAULT_TIMEOUT)?.ok_or(Error::NotFound)?;
-        let mut bulb = Self::connect(info.ip)?;
-        bulb.info = info;
+        let found = discovery::locate(discovery::DEFAULT_TIMEOUT)?.ok_or(Error::NotFound)?;
+        Self::from_found(found)
+    }
+
+    /// Use the connection discovery already opened, if it needed one, so
+    /// finding the bulb and connecting to it cost one connection together.
+    fn from_found(found: discovery::Found) -> Result<LanBulb> {
+        let discovery::Found { info, stream } = found;
+        let mut bulb = Self::closed(SocketAddrV4::new(info.ip, LAN_PORT), info);
+        if let Some(stream) = stream {
+            bulb.conn = Some(Conn::new(stream)?);
+        }
+        bulb.ensure_conn()?;
         Ok(bulb)
     }
 
     /// Connect to an explicit address without touching the config.
-    fn open(addr: SocketAddrV4, info: BulbInfo) -> Result<LanBulb> {
-        let mut bulb = LanBulb {
+    pub(crate) fn open(addr: SocketAddrV4, info: BulbInfo) -> Result<LanBulb> {
+        let mut bulb = Self::closed(addr, info);
+        bulb.ensure_conn()?;
+        Ok(bulb)
+    }
+
+    /// Not connected yet; the first command opens the connection.
+    fn closed(addr: SocketAddrV4, info: BulbInfo) -> LanBulb {
+        LanBulb {
             info,
             transition_ms: DEFAULT_TRANSITION_MS,
             addr,
             conn: None,
             next_id: 1,
             known: Known::NOTHING,
+            props: None,
+            news: false,
             reply_timeout: IO_TIMEOUT,
-        };
-        bulb.ensure_conn()?;
-        Ok(bulb)
+        }
+    }
+
+    /// Shorten the reply deadline, so tests of a silent bulb are quick.
+    #[cfg(any(test, feature = "fake-bulb"))]
+    pub fn set_reply_timeout(&mut self, timeout: Duration) {
+        self.reply_timeout = timeout;
     }
 
     /// Address, name and model. The name is updated from the bulb's `name`
@@ -204,58 +234,77 @@ impl LanBulb {
     fn drop_conn(&mut self) {
         self.conn = None;
         self.known = Known::NOTHING;
+        self.props = None;
+        self.news = false;
     }
 
-    /// Fold any notifications already waiting on the socket into `known`,
-    /// without blocking. A dead connection is dropped quietly; the next
-    /// command reconnects.
-    fn sync_notifications(&mut self) {
-        let Some(conn) = self.conn.as_mut() else {
+    /// Take in a notification.
+    fn fold(&mut self, changed: &Map<String, Value>) {
+        self.known.fold(changed);
+        let Some(props) = &mut self.props else {
             return;
+        };
+        for (name, value) in STATE_PROPS.iter().zip(props) {
+            if let Some(new) = changed.get(*name).filter(|new| *new != value) {
+                value.clone_from(new);
+                self.news = true;
+            }
+        }
+    }
+
+    /// Take in any notifications already waiting on the socket, without
+    /// blocking. A dead connection is dropped and reported.
+    fn listen(&mut self) -> io::Result<()> {
+        let Some(conn) = self.conn.as_mut() else {
+            return Ok(());
         };
         match conn.drain() {
             Ok(lines) => {
                 for line in lines {
                     if let Some(Incoming::Props(props)) = parse_message(&line) {
-                        self.known.fold(&props);
+                        self.fold(&props);
                     }
                 }
+                Ok(())
             }
             Err(e) => {
                 log::debug!("connection to {} lost while idle: {e}", self.addr);
                 self.drop_conn();
+                Err(e)
             }
         }
     }
 
     // -- requests -----------------------------------------------------------
 
-    /// Send one command and wait for its reply, reconnecting and retrying
-    /// once if the first attempt fails with an I/O error. Safe to repeat:
-    /// every request this client sends is idempotent (reads, absolute
-    /// setters, `start_cf`, `stop_cf`; never the bulb's own `toggle`).
+    /// Send one command and wait for its reply. If a connection that has
+    /// worked before fails with an I/O error, reconnect and retry once. Safe
+    /// to repeat: every request this client sends is idempotent (reads,
+    /// absolute setters, `start_cf`, `stop_cf`; never the bulb's own
+    /// `toggle`).
+    ///
+    /// So an `Error::Io` from here is always about a connection on which the
+    /// bulb never answered, and no connection is left open after it.
     fn call(&mut self, method: &str, params: &[Value]) -> Result<Vec<Value>> {
-        match self.call_once(method, params, self.reply_timeout) {
-            Err(Error::Io(e)) => {
-                log::info!("{method} to {} failed ({e}); reconnecting", self.addr);
-                self.drop_conn();
-                let retry = self.call_once(method, params, self.reply_timeout);
-                if matches!(retry, Err(Error::Io(_))) {
+        loop {
+            // A connection that died while idle is simply replaced.
+            let _ = self.listen();
+            self.ensure_conn()?;
+            match self.call_once(method, params) {
+                Err(Error::Io(e)) => {
+                    let stale = self.conn.as_ref().is_some_and(|c| c.has_replied);
                     self.drop_conn();
+                    if !stale {
+                        return Err(Error::Io(e));
+                    }
+                    log::info!("{method} to {} failed ({e}); reconnecting", self.addr);
                 }
-                retry
+                other => return other,
             }
-            other => other,
         }
     }
 
-    fn call_once(
-        &mut self,
-        method: &str,
-        params: &[Value],
-        timeout: Duration,
-    ) -> Result<Vec<Value>> {
-        self.sync_notifications();
+    fn call_once(&mut self, method: &str, params: &[Value]) -> Result<Vec<Value>> {
         let id = self.next_id;
         self.next_id += 1;
         let mut request = json!({"id": id, "method": method, "params": params}).to_string();
@@ -264,7 +313,7 @@ impl LanBulb {
         let conn = self.ensure_conn()?;
         conn.send(request.as_bytes())?;
         let start = Instant::now();
-        let deadline = start + timeout;
+        let deadline = start + self.reply_timeout;
         let mut nudge_at = Some(start + NUDGE_AFTER).filter(|&at| at < deadline);
         loop {
             let conn = self.conn.as_mut().expect("connected");
@@ -281,12 +330,15 @@ impl LanBulb {
                 None => conn.read_line(deadline)?,
             };
             match parse_message(&line) {
-                Some(Incoming::Reply { id: got, outcome }) if got == id => return outcome,
+                Some(Incoming::Reply { id: got, outcome }) if got == id => {
+                    self.conn.as_mut().expect("connected").has_replied = true;
+                    return outcome;
+                }
                 Some(Incoming::Reply { id: got, .. }) => {
                     // A late answer to an earlier request that timed out.
                     log::debug!("skipping reply to stale request {got}");
                 }
-                Some(Incoming::Props(props)) => self.known.fold(&props),
+                Some(Incoming::Props(props)) => self.fold(&props),
                 None => log::debug!(
                     "skipping unrecognised line from bulb: {}",
                     String::from_utf8_lossy(&line)
@@ -328,7 +380,7 @@ impl LanBulb {
     ///   state was stale): turn on and retry once.
     /// * With `end_flow`, a flow known to be running is stopped first.
     fn write_on(&mut self, method: &str, params: &[Value], end_flow: bool) -> Result<()> {
-        self.sync_notifications();
+        let _ = self.listen();
         let mut powered = false;
         if self.known.power != Power::On {
             self.send_power(true)?;
@@ -361,39 +413,24 @@ impl LanBulb {
 impl LightBackend for LanBulb {
     fn state(&mut self) -> Result<LightState> {
         let params: Vec<Value> = STATE_PROPS.iter().map(|&p| p.into()).collect();
-
-        // Fast path: ask on the open connection with a short deadline, so a
-        // bulb that vanished costs about a second without opening a probe
-        // connection on every poll. Only an I/O failure falls through.
-        self.sync_notifications();
-        let mut fast = None;
-        if self.conn.is_some() {
-            match self.call_once("get_prop", &params, STATE_PROBE_TIMEOUT) {
-                Err(Error::Io(e)) => {
-                    log::debug!("get_prop on the open connection failed ({e})");
-                    self.drop_conn();
-                }
-                other => fast = Some(other),
-            }
-        }
-        let values = match fast {
-            Some(result) => result?,
-            None => {
-                // No usable connection: probe before (re)connecting, since
-                // the connect and socket timeouts are generous.
-                if !probe_addr(self.addr, STATE_PROBE_TIMEOUT) {
-                    return Err(Error::Unreachable(*self.addr.ip()));
-                }
-                self.call("get_prop", &params)?
-            }
-        };
+        let values = self.call("get_prop", &params)?;
         let state = state_from_props(&values)?;
         self.known.power = state.power;
         self.known.flowing = Some(state.flowing);
         if let Some(name) = &state.name {
             self.info.name.clone_from(name);
         }
+        self.props = Some(values);
+        self.news = false;
         Ok(state)
+    }
+
+    fn pushed(&mut self) -> Result<Option<LightState>> {
+        self.listen()?;
+        match &self.props {
+            Some(props) if std::mem::take(&mut self.news) => state_from_props(props).map(Some),
+            _ => Ok(None),
+        }
     }
 
     fn set_power(&mut self, on: bool) -> Result<()> {
@@ -617,16 +654,22 @@ fn state_from_props(values: &[Value]) -> Result<LightState> {
 struct Conn {
     stream: TcpStream,
     buf: Vec<u8>,
+    /// The bulb has answered a request on this connection.
+    has_replied: bool,
 }
 
 impl Conn {
     fn open(addr: SocketAddrV4) -> io::Result<Conn> {
-        let stream = TcpStream::connect_timeout(&addr.into(), CONNECT_TIMEOUT)?;
+        Self::new(TcpStream::connect_timeout(&addr.into(), CONNECT_TIMEOUT)?)
+    }
+
+    fn new(stream: TcpStream) -> io::Result<Conn> {
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         Ok(Conn {
             stream,
             buf: Vec::new(),
+            has_replied: false,
         })
     }
 
@@ -708,9 +751,32 @@ impl Conn {
     }
 }
 
+impl Drop for Conn {
+    /// Close so that the bulb sees an orderly end and frees the slot.
+    /// Closing a socket with unread data in it sends a reset instead of a
+    /// FIN, so send the FIN first and read what is left, briefly.
+    fn drop(&mut self) {
+        if self.stream.shutdown(Shutdown::Write).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + CLOSE_WAIT;
+        let mut rest = [0u8; 1024];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.stream.set_read_timeout(Some(left)).is_err() {
+                return;
+            }
+            if !matches!(self.stream.read(&mut rest), Ok(n) if n > 0) {
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::{get_prop_reply, method, notification, ok, FakeBulb, Reply};
     use crate::flow::{FlowEnd, FlowStep};
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
@@ -869,143 +935,6 @@ mod tests {
         ));
     }
 
-    // -- fake bulb ------------------------------------------------------------
-
-    enum Reply {
-        /// Write these lines (each gets `\r\n`) in a single write.
-        Lines(Vec<String>),
-        /// Write these raw pieces with a short pause between them.
-        Chunks(Vec<String>),
-        /// Close the connection without answering.
-        Hangup,
-    }
-
-    type Log = Arc<Mutex<Vec<(usize, Value)>>>;
-
-    /// A scripted bulb on 127.0.0.1. Every connection (including the
-    /// reachability probes `state()` makes) gets an index; each request is
-    /// logged with its connection index and answered by the script.
-    struct FakeBulb {
-        addr: SocketAddrV4,
-        log: Log,
-        /// Empty lines received (see [`NUDGE`]).
-        nudges: Arc<Mutex<usize>>,
-    }
-
-    impl FakeBulb {
-        fn start(script: impl FnMut(&Value) -> Reply + Send + 'static) -> FakeBulb {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let log: Log = Arc::default();
-            let script = Arc::new(Mutex::new(script));
-            let accept_log = Arc::clone(&log);
-            let nudges: Arc<Mutex<usize>> = Arc::default();
-            let accept_nudges = Arc::clone(&nudges);
-            thread::spawn(move || {
-                for (index, stream) in listener.incoming().enumerate() {
-                    let Ok(stream) = stream else { return };
-                    let (log, script) = (Arc::clone(&accept_log), Arc::clone(&script));
-                    let nudges = Arc::clone(&accept_nudges);
-                    thread::spawn(move || {
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut writer = stream;
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                                return;
-                            }
-                            assert!(line.ends_with("\r\n"), "request not CRLF-terminated");
-                            if line.trim().is_empty() {
-                                *nudges.lock().unwrap() += 1;
-                                continue;
-                            }
-                            let request: Value = serde_json::from_str(line.trim()).unwrap();
-                            log.lock().unwrap().push((index, request.clone()));
-                            let reply = (script.lock().unwrap())(&request);
-                            match reply {
-                                Reply::Lines(lines) => {
-                                    let mut out = String::new();
-                                    for l in lines {
-                                        out.push_str(&l);
-                                        out.push_str("\r\n");
-                                    }
-                                    let _ = writer.write_all(out.as_bytes());
-                                }
-                                Reply::Chunks(chunks) => {
-                                    for c in chunks {
-                                        let _ = writer.write_all(c.as_bytes());
-                                        thread::sleep(Duration::from_millis(30));
-                                    }
-                                }
-                                Reply::Hangup => return,
-                            }
-                        }
-                    });
-                }
-            });
-            FakeBulb {
-                addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
-                log,
-                nudges,
-            }
-        }
-
-        /// A well-behaved bulb in `power`, answering `ok` to every write.
-        fn simple(power: &'static str) -> FakeBulb {
-            Self::start(move |req| match method(req) {
-                "get_prop" => Reply::Lines(vec![get_prop_reply(req, power)]),
-                _ => Reply::Lines(vec![ok(req)]),
-            })
-        }
-
-        fn connect(&self) -> LanBulb {
-            LanBulb::open(self.addr, BulbInfo::unnamed(Ipv4Addr::LOCALHOST)).unwrap()
-        }
-
-        fn requests(&self) -> Vec<Value> {
-            self.log
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(_, r)| r.clone())
-                .collect()
-        }
-
-        fn methods(&self) -> Vec<String> {
-            self.requests()
-                .iter()
-                .map(|r| method(r).to_owned())
-                .collect()
-        }
-
-        fn connections_used(&self) -> Vec<usize> {
-            let mut used: Vec<usize> = self.log.lock().unwrap().iter().map(|(c, _)| *c).collect();
-            used.dedup();
-            used
-        }
-    }
-
-    fn method(req: &Value) -> &str {
-        req["method"].as_str().unwrap()
-    }
-
-    fn ok(req: &Value) -> String {
-        json!({"id": req["id"], "result": ["ok"]}).to_string()
-    }
-
-    fn get_prop_reply(req: &Value, power: &str) -> String {
-        json!({
-            "id": req["id"],
-            "result": [power, "80", "3000", "16711680", "0", "0", "2", "0", "Lamp"]
-        })
-        .to_string()
-    }
-
-    fn notification(props: Value) -> String {
-        json!({"method": "props", "params": props}).to_string()
-    }
-
     // -- client against the fake ------------------------------------------------
 
     #[test]
@@ -1060,37 +989,70 @@ mod tests {
         assert_eq!(bulb.state().unwrap().power, Power::Off);
     }
 
+    /// Answers the first `n` requests, then does `after`.
+    fn answers_then(n: usize, after: fn() -> Reply) -> FakeBulb {
+        let mut left = n;
+        FakeBulb::start(move |req| {
+            if left == 0 {
+                return after();
+            }
+            left -= 1;
+            Reply::Lines(vec![match method(req) {
+                "get_prop" => get_prop_reply(req, "on"),
+                _ => ok(req),
+            }])
+        })
+    }
+
+    fn silence() -> Reply {
+        Reply::Lines(vec![])
+    }
+
     #[test]
-    fn dropped_connection_reconnects_and_retries_once() {
-        let mut first = true;
+    fn a_stale_connection_is_replaced_and_the_command_retried_once() {
+        let mut n = 0;
         let fake = FakeBulb::start(move |req| {
-            if std::mem::take(&mut first) {
+            n += 1;
+            if n == 2 {
                 Reply::Hangup
             } else {
                 Reply::Lines(vec![ok(req)])
             }
         });
         let mut bulb = fake.connect();
+        bulb.set_power(true).unwrap();
         bulb.set_power(false).unwrap();
-        assert_eq!(fake.methods(), ["set_power", "set_power"]);
-        assert_eq!(
-            fake.connections_used().len(),
-            2,
-            "retry used a new connection"
-        );
+        assert_eq!(fake.methods(), ["set_power"; 3]);
+        assert_eq!(fake.connections_used(), [0, 1]);
+        assert_eq!((fake.accepted(), fake.most_open()), (2, 1));
     }
 
     #[test]
-    fn second_failure_is_reported() {
-        let fake = FakeBulb::start(|_| Reply::Hangup);
-        let mut bulb = fake.connect();
-        assert!(matches!(bulb.set_power(true), Err(Error::Io(_))));
-        assert_eq!(fake.methods(), ["set_power", "set_power"]);
+    fn a_failed_retry_is_reported_as_silence() {
+        for after in [silence, || Reply::Hangup] {
+            let fake = answers_then(1, after);
+            let mut bulb = fake.connect();
+            bulb.set_reply_timeout(Duration::from_millis(100));
+            bulb.state().unwrap();
+            assert!(bulb.state().unwrap_err().is_silence());
+            assert_eq!(fake.accepted(), 2, "one replacement and no more");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_never_worked_is_not_replaced() {
+        for after in [silence, || Reply::Hangup] {
+            let fake = answers_then(0, after);
+            let mut bulb = fake.connect();
+            bulb.set_reply_timeout(Duration::from_millis(100));
+            assert!(bulb.state().unwrap_err().is_silence());
+            assert_eq!(fake.accepted(), 1);
+        }
     }
 
     #[test]
     fn a_silent_bulb_is_nudged_once_then_given_up_on() {
-        let fake = FakeBulb::start(|_| Reply::Lines(vec![]));
+        let fake = answers_then(0, silence);
         let mut bulb = fake.connect();
         bulb.reply_timeout = NUDGE_AFTER * 2;
         let start = Instant::now();
@@ -1099,14 +1061,104 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let took = start.elapsed();
-        assert_eq!(fake.methods(), ["set_power", "set_power"]);
-        assert_eq!(fake.connections_used(), [0, 1]);
-        // One nudge per connection, then the full deadline on each.
-        assert_eq!(*fake.nudges.lock().unwrap(), 2);
+        assert_eq!(fake.methods(), ["set_power"]);
+        assert_eq!(fake.nudges(), 1);
         assert!(
-            took >= NUDGE_AFTER * 4 && took < NUDGE_AFTER * 6,
+            took >= NUDGE_AFTER * 2 && took < NUDGE_AFTER * 3,
             "{took:?}"
         );
+    }
+
+    // -- notifications ----------------------------------------------------------
+
+    /// `pushed()` until there is news, which takes a moment to arrive.
+    fn await_push(bulb: &mut LanBulb) -> LightState {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(state) = bulb.pushed().unwrap() {
+                return state;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no news from the bulb");
+    }
+
+    #[test]
+    fn notifications_update_the_state_without_a_command() {
+        let fake = FakeBulb::simple("on");
+        let mut bulb = fake.connect();
+        assert_eq!(bulb.pushed().unwrap(), None, "nothing read yet");
+        let before = bulb.state().unwrap();
+        assert_eq!(bulb.pushed().unwrap(), None, "nothing has changed");
+
+        fake.push(&notification(json!({"bright": "10"})));
+        let state = await_push(&mut bulb);
+        assert_eq!(
+            state,
+            LightState {
+                brightness: 10,
+                ..before
+            }
+        );
+        assert_eq!(bulb.pushed().unwrap(), None, "news is handed out once");
+
+        fake.push(&notification(
+            json!({"color_mode": "3", "hue": "120", "sat": "100"}),
+        ));
+        let state = await_push(&mut bulb);
+        assert_eq!(state.rgb, Rgb::from_hsv(120, 100));
+        assert_eq!(state.brightness, 10, "earlier news is kept");
+
+        fake.push(&notification(json!({"power": "off"})));
+        assert_eq!(await_push(&mut bulb).power, Power::Off);
+        assert_eq!(fake.methods(), ["get_prop"]);
+    }
+
+    #[test]
+    fn notifications_around_a_reply_are_kept() {
+        let fake = FakeBulb::start(|req| {
+            Reply::Lines(match method(req) {
+                "get_prop" => vec![get_prop_reply(req, "on")],
+                _ => vec![
+                    notification(json!({"bright": "33"})),
+                    ok(req),
+                    notification(json!({"ct": "5000"})),
+                ],
+            })
+        });
+        let mut bulb = fake.connect();
+        bulb.state().unwrap();
+        bulb.set_brightness(33).unwrap();
+        // Both lines came in one write with the reply between them.
+        let state = await_push(&mut bulb);
+        assert_eq!((state.brightness, state.ct), (33, 5000));
+        assert_eq!(fake.methods(), ["get_prop", "set_bright"]);
+    }
+
+    #[test]
+    fn a_hang_up_while_idle_is_reported_once() {
+        let fake = FakeBulb::simple("on");
+        let mut bulb = fake.connect();
+        bulb.state().unwrap();
+        fake.hang_up();
+        thread::sleep(Duration::from_millis(50));
+        assert!(bulb.pushed().is_err());
+        assert_eq!(bulb.pushed().unwrap(), None);
+        assert_eq!(fake.accepted(), 1, "listening never reconnects");
+        assert!(bulb.state().unwrap().is_on());
+        assert_eq!(fake.accepted(), 2);
+    }
+
+    #[test]
+    fn closing_with_unread_news_still_ends_in_a_fin() {
+        let fake = FakeBulb::simple("on");
+        let mut bulb = fake.connect();
+        bulb.state().unwrap();
+        fake.push(&notification(json!({"bright": "10"})));
+        thread::sleep(Duration::from_millis(50));
+        drop(bulb);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!((fake.open_now(), fake.resets()), (0, 0));
     }
 
     /// A bulb in the lagging state seen on real hardware: on each
@@ -1191,7 +1243,7 @@ mod tests {
         bulb.state().unwrap();
         bulb.set_brightness(30).unwrap();
         assert_eq!(fake.methods(), ["get_prop", "set_bright"]);
-        assert_eq!(*fake.nudges.lock().unwrap(), 0);
+        assert_eq!(fake.nudges(), 0);
     }
 
     #[test]
@@ -1406,15 +1458,7 @@ mod tests {
             Err(Error::Unreachable(_))
         ));
 
-        let mut bulb = LanBulb {
-            info: BulbInfo::unnamed(Ipv4Addr::LOCALHOST),
-            transition_ms: DEFAULT_TRANSITION_MS,
-            addr,
-            conn: None,
-            next_id: 1,
-            known: Known::NOTHING,
-            reply_timeout: IO_TIMEOUT,
-        };
+        let mut bulb = LanBulb::closed(addr, BulbInfo::unnamed(Ipv4Addr::LOCALHOST));
         let start = Instant::now();
         assert!(matches!(bulb.state(), Err(Error::Unreachable(_))));
         assert!(matches!(bulb.set_power(true), Err(Error::Unreachable(_))));
@@ -1431,42 +1475,6 @@ mod tests {
         // One connection total: no reachability probe per poll.
         assert_eq!(fake.connections_used(), [0]);
         assert_eq!(fake.methods(), ["get_prop", "get_prop", "get_prop"]);
-    }
-
-    #[test]
-    fn state_after_a_dropped_connection_probes_and_reconnects() {
-        let mut first = true;
-        let fake = FakeBulb::start(move |req| {
-            if std::mem::take(&mut first) {
-                Reply::Hangup
-            } else {
-                Reply::Lines(vec![get_prop_reply(req, "on")])
-            }
-        });
-        let mut bulb = fake.connect();
-        assert!(bulb.state().unwrap().is_on());
-        // Connection 0 hung up; 1 was the probe; 2 answered.
-        assert_eq!(fake.connections_used(), [0, 2]);
-    }
-
-    #[test]
-    fn silent_open_connection_fails_over_quickly() {
-        // The bulb accepts but never answers on the first connection, as
-        // when it has gone away without a FIN; the fast path gives up after
-        // STATE_PROBE_TIMEOUT instead of IO_TIMEOUT.
-        let mut first = true;
-        let fake = FakeBulb::start(move |req| {
-            if std::mem::take(&mut first) {
-                Reply::Lines(vec![])
-            } else {
-                Reply::Lines(vec![get_prop_reply(req, "off")])
-            }
-        });
-        let mut bulb = fake.connect();
-        let start = Instant::now();
-        assert_eq!(bulb.state().unwrap().power, Power::Off);
-        let took = start.elapsed();
-        assert!(took >= STATE_PROBE_TIMEOUT && took < IO_TIMEOUT, "{took:?}");
     }
 
     #[test]

@@ -111,6 +111,20 @@ pub enum Error {
     Provision(String),
 }
 
+impl Error {
+    /// The bulb took the connection but never answered on it: it ran out of
+    /// time, or hung up. It is on the network, so this is not the same as
+    /// [`Error::Unreachable`] or [`Error::NotFound`], and trying again soon
+    /// only adds to its load.
+    pub fn is_silence(&self) -> bool {
+        use std::io::ErrorKind::*;
+        matches!(self, Error::Io(e) if matches!(
+            e.kind(),
+            TimedOut | WouldBlock | UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
+        ))
+    }
+}
+
 /// `std::result::Result` specialised to this crate's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

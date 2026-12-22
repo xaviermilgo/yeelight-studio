@@ -44,6 +44,9 @@ impl LightBackend for SlowMock {
         self.wait();
         self.bulb.state()
     }
+    fn pushed(&mut self) -> Result<Option<LightState>> {
+        self.bulb.pushed()
+    }
     fn set_power(&mut self, on: bool) -> Result<()> {
         self.wait();
         self.bulb.set_power(on)
