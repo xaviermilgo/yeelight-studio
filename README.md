@@ -110,6 +110,7 @@ Your settings and saved scenes stay in place.
 ## Good to know
 
 - The bulb accepts only a few connections at once. If the app or a command says the light did not reply in time, close other apps controlling it and try again in a few seconds.
+- If the window says the light is on your network but isn't answering, switch the light off and on at the wall. The app leaves a light in that state mostly alone, trying again after longer and longer pauses of up to ten minutes. Press "Try connecting again" to try at once.
 - Settings live in `~/.config/yeelight/`: the bulb's address, the Wi-Fi it joined, your room name, your saved scenes and your colour flow settings.
 - The code is in three crates: `crates/yeelight-core` (protocol, discovery, setup, scenes), `crates/yeelightctl` (command line) and `crates/yeelight-studio` (app and tray). Run the tests with `cargo test --workspace`.
 - This is an unofficial project. It is not affiliated with Yeelight or Xiaomi.
