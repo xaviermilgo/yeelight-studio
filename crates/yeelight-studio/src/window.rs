@@ -207,17 +207,10 @@ impl eframe::App for WindowApp<'_> {
                         ));
                     }
                 }
-                TrayEvent::Quit => {
-                    studio.quit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                TrayEvent::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 _ => {}
             }
         }
-        if ctx.input(|i| i.viewport().close_requested()) && studio.tray.is_none() {
-            studio.quit = true;
-        }
-
         studio.note_focus(ctx.input(|i| i.focused));
 
         if let Some(script) = &mut self.script {

@@ -49,6 +49,26 @@ pub enum Conn {
     Setup(Stage),
 }
 
+/// Why the app is quitting, for its log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quit {
+    Tray,
+    Request,
+    WindowClosed,
+    TrayGone,
+}
+
+impl std::fmt::Display for Quit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Quit::Tray => "Quit was chosen in the tray menu",
+            Quit::Request => "another launch asked with --quit",
+            Quit::WindowClosed => "the window was closed and there is no tray",
+            Quit::TrayGone => "the tray stopped while the window was closed",
+        })
+    }
+}
+
 /// A short note shown in place (a rhythm that ended, a change that failed).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
@@ -104,7 +124,8 @@ pub struct Studio {
     pub removed: Option<(usize, Scene, Instant)>,
     pub hex_edit: Option<String>,
     pub hex_invalid: bool,
-    pub quit: bool,
+    /// Set once the app is to quit.
+    pub quit: Option<Quit>,
     pub window_size: Option<egui::Vec2>,
     /// Whether the window had focus last frame; `None` before its first.
     had_focus: Option<bool>,
@@ -159,7 +180,7 @@ impl Studio {
             removed: None,
             hex_edit: None,
             hex_invalid: false,
-            quit: false,
+            quit: None,
             window_size: None,
             had_focus: None,
             tray_shown: None,
@@ -696,11 +717,12 @@ impl Studio {
     /// `ShowWindow`/`Quit` requests for the caller, which knows whether a
     /// window exists.
     pub fn drain_tray(&mut self) -> Vec<TrayEvent> {
-        let mut events: Vec<TrayEvent> = self.remote.iter().flat_map(Receiver::try_iter).collect();
+        let remote = self.remote.iter().flat_map(Receiver::try_iter);
+        let mut events: Vec<(TrayEvent, Quit)> = remote.map(|e| (e, Quit::Request)).collect();
         let mut gone = false;
         while let Some(tray) = &self.tray {
             match tray.events().try_recv() {
-                Ok(event) => events.push(event),
+                Ok(event) => events.push((event, Quit::Tray)),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     gone = true;
@@ -715,7 +737,7 @@ impl Studio {
             self.tray = None;
         }
         let mut window = Vec::new();
-        for event in events {
+        for (event, source) in events {
             match event {
                 TrayEvent::TogglePower => self.toggle_power(),
                 TrayEvent::Brightness(pct) => self.set_brightness(pct, true),
@@ -732,7 +754,11 @@ impl Studio {
                         None => log::warn!("tray asked for unknown scene {name:?}"),
                     }
                 }
-                TrayEvent::ShowWindow | TrayEvent::Quit => window.push(event),
+                TrayEvent::ShowWindow => window.push(event),
+                TrayEvent::Quit => {
+                    self.quit = Some(source);
+                    window.push(event);
+                }
             }
         }
         window
@@ -766,6 +792,7 @@ impl Studio {
                 }
             }
             if self.tray.is_none() {
+                self.quit = Some(Quit::TrayGone);
                 return false;
             }
             // Coalescers only hold final values here (tray clicks), so they
@@ -819,6 +846,7 @@ mod tests {
             vec![TrayEvent::ShowWindow, TrayEvent::Quit]
         );
         assert_eq!(studio.light.is_on(), !was_on);
+        assert_eq!(studio.quit, Some(Quit::Request));
     }
 
     #[test]

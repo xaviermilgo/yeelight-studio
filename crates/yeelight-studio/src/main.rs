@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use yeelight_core::Preferences;
 
-use crate::app::Studio;
+use crate::app::{Quit, Studio};
 use crate::instance::{Claim, Command, Primary};
 use crate::mock::{DemoConnector, Scenario};
 use crate::tray::TrayEvent;
@@ -230,8 +230,11 @@ fn run_studio(args: &Args, mut instance: Option<Primary>) -> eframe::Result {
     studio.toggle_on_connect = args.command == Some(Command::Toggle);
 
     loop {
-        window::run(&mut studio, &waker, None)?;
-        if studio.quit || studio.tray.is_none() {
+        if let Err(e) = window::run(&mut studio, &waker, None) {
+            log::info!("quitting: the window failed");
+            return Err(e);
+        }
+        if studio.quit.is_some() || studio.tray.is_none() {
             break;
         }
         log::info!("window closed; still running in the tray");
@@ -240,6 +243,7 @@ fn run_studio(args: &Args, mut instance: Option<Primary>) -> eframe::Result {
         }
         log::info!("opening the window again");
     }
+    log::info!("quitting: {}", studio.quit.unwrap_or(Quit::WindowClosed));
     // Before the tray and worker wind down, so a launch from here on starts
     // afresh instead of talking to a studio that is leaving.
     drop(instance);
