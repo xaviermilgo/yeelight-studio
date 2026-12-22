@@ -685,6 +685,7 @@ impl Studio {
     pub fn window_opening(&mut self) {
         self.field_target = None;
         self.had_focus = None;
+        self.worker.send(Command::Window(true));
     }
 
     // -----------------------------------------------------------------------
@@ -752,6 +753,7 @@ impl Studio {
     /// While the window is closed: keep the worker and tray going until the
     /// tray asks for the window again (`true`) or to quit (`false`).
     pub fn run_without_window(&mut self) -> bool {
+        self.worker.send(Command::Window(false));
         loop {
             if let Some(event) = self.worker.wait_event(Duration::from_millis(200)) {
                 self.on_event(event, Instant::now());

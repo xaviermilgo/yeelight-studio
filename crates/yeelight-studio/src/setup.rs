@@ -69,6 +69,10 @@ pub fn explain(error: &Error, during: During) -> Notice {
             "The light hasn't appeared on your Wi-Fi yet.",
             "A new light can take a minute or two. Wait until it stops blinking, then try connecting again.",
         ),
+        (Connecting, e) if e.is_silence() => Notice::new(
+            "The light is on your network but isn't answering.",
+            "Switch it off and on at the wall; that fixes it. Yeelight Studio then finds it within ten minutes, or at once if you try connecting again.",
+        ),
         (Connecting, Error::Unreachable(_) | Error::Io(_)) => Notice::new(
             "The light is on your network but isn't answering.",
             "Turn it off and on at the wall, wait ten seconds, then try connecting again.",
@@ -355,6 +359,10 @@ mod tests {
                 },
                 During::Searching,
             ),
+            (
+                Error::Io(std::io::ErrorKind::TimedOut.into()),
+                During::Connecting,
+            ),
             (Error::Protocol("bad json".into()), During::Connecting),
             (
                 Error::Bulb {
@@ -387,6 +395,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_silent_light_is_told_apart_from_an_unreachable_one() {
+        let silent = explain(
+            &Error::Io(std::io::ErrorKind::WouldBlock.into()),
+            During::Connecting,
+        );
+        assert!(silent.what.contains("on your network but isn't answering"));
+        assert!(silent.next.contains("off and on at the wall"));
+        let gone = explain(
+            &Error::Unreachable(Ipv4Addr::new(192, 0, 2, 1)),
+            During::Connecting,
+        );
+        assert_ne!(silent, gone);
     }
 
     #[test]
