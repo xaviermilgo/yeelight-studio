@@ -106,6 +106,11 @@ pub enum Error {
     #[error("MiIO: {0}")]
     Miio(String),
 
+    /// The network is in range but not on 2.4 GHz, the only band the bulb
+    /// has; the message is user-facing.
+    #[error("“{ssid}” isn't on 2.4 GHz, and the bulb only joins 2.4 GHz Wi-Fi")]
+    WrongBand { ssid: String },
+
     /// A provisioning step failed; the message is user-facing.
     #[error("provisioning failed: {0}")]
     Provision(String),
