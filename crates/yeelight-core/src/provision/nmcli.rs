@@ -28,6 +28,67 @@ const IP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often a running child is polled for exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// One access point in range. A network has a row per access point, so one
+/// name can be on several frequencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibleNetwork {
+    pub ssid: String,
+    /// This computer is joined to it.
+    pub active: bool,
+    pub freq_mhz: u32,
+    /// 0 to 100.
+    pub signal: u8,
+    /// Such as `WPA2`; empty for an open network.
+    pub security: String,
+}
+
+impl VisibleNetwork {
+    /// On 2.4 GHz, the only band the bulb's radio has.
+    pub fn is_2_4ghz(&self) -> bool {
+        (2400..=2500).contains(&self.freq_mhz)
+    }
+}
+
+/// Whether the bulb could join a network, judged by what is in range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// On 2.4 GHz, whatever else it is on too.
+    Joinable,
+    /// In range, but not on 2.4 GHz.
+    WrongBand,
+    /// Hidden, out of range or misspelt: there is no telling.
+    NotVisible,
+}
+
+/// Whether the bulb could join the network called `ssid`.
+pub fn reach(networks: &[VisibleNetwork], ssid: &str) -> Reach {
+    let mut reach = Reach::NotVisible;
+    for network in networks.iter().filter(|n| n.ssid == ssid) {
+        if network.is_2_4ghz() {
+            return Reach::Joinable;
+        }
+        reach = Reach::WrongBand;
+    }
+    reach
+}
+
+/// Names of the networks the bulb could join, strongest first, without the
+/// setup networks of bulbs.
+pub fn joinable_ssids(networks: &[VisibleNetwork]) -> Vec<String> {
+    let mut usable: Vec<_> = networks
+        .iter()
+        .filter(|n| n.is_2_4ghz() && !is_bulb_ap(&n.ssid))
+        .collect();
+    usable.sort_by_key(|n| std::cmp::Reverse(n.signal));
+    let mut names: Vec<String> = Vec::new();
+    for network in usable {
+        if !names.contains(&network.ssid) {
+            names.push(network.ssid.clone());
+        }
+    }
+    names
+}
+
 /// True for a Yeelight pairing AP: starts with `yeelink-` or contains
 /// `yeelight` (case-insensitive).
 pub fn is_bulb_ap(ssid: &str) -> bool {
@@ -48,6 +109,21 @@ pub fn wifi_ssids() -> Result<Vec<String>> {
 /// The first visible SSID for which [`is_bulb_ap`] holds.
 pub fn find_bulb_ap() -> Result<Option<String>> {
     Ok(wifi_ssids()?.into_iter().find(|s| is_bulb_ap(s)))
+}
+
+/// Every access point in range that gives its name
+/// (`nmcli -t -f ACTIVE,SSID,FREQ,SIGNAL,SECURITY device wifi list`).
+/// nmcli scans first when its last scan is more than 30 s old.
+pub fn visible_networks() -> Result<Vec<VisibleNetwork>> {
+    let out = nmcli(&[
+        "-t",
+        "-f",
+        "ACTIVE,SSID,FREQ,SIGNAL,SECURITY",
+        "device",
+        "wifi",
+        "list",
+    ])?;
+    Ok(parse_networks(&out))
 }
 
 /// SSID this machine is currently joined to
@@ -159,6 +235,27 @@ pub fn parse_ssid_list(output: &str) -> Vec<String> {
         }
     }
     ssids
+}
+
+/// Parse `ACTIVE:SSID:FREQ:SIGNAL:SECURITY` lines, where `FREQ` looks like
+/// `2437 MHz`. Rows without a name or a readable frequency are dropped.
+pub fn parse_networks(output: &str) -> Vec<VisibleNetwork> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = split_terse(line).into_iter();
+            let active = fields.next()? == "yes";
+            let ssid = fields.next().filter(|s| !s.is_empty())?;
+            let freq_mhz = fields.next()?.split_whitespace().next()?.parse().ok()?;
+            Some(VisibleNetwork {
+                ssid,
+                active,
+                freq_mhz,
+                signal: fields.next()?.parse().unwrap_or(0),
+                security: fields.next().unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 /// Parse `ACTIVE:SSID` lines; the SSID of the first `yes:` line.
@@ -372,6 +469,56 @@ back\\\\slash:30
         );
         assert!(parse_ssid_list("").is_empty());
         assert!(parse_ssid_list(":90\n:12\n").is_empty());
+    }
+
+    const NETWORKS: &str = "\
+no:Home:2437 MHz:55:WPA2
+yes:Home:5180 MHz:80:WPA2
+no:Home-5G:5765 MHz:90:WPA2 WPA3
+no:Attic\\: up\\\\down:2412 MHz:70:
+no::2462 MHz:60:WPA2
+no:yeelink-light-color1_miap9f3c:2437 MHz:99:
+no:Home:2462 MHz:75:WPA2
+no:Broken:-- MHz:50:WPA2
+";
+
+    #[test]
+    fn networks_with_their_frequencies() {
+        let all = parse_networks(NETWORKS);
+        assert_eq!(all.len(), 6, "{all:?}");
+        assert_eq!(
+            all[1],
+            VisibleNetwork {
+                ssid: "Home".into(),
+                active: true,
+                freq_mhz: 5180,
+                signal: 80,
+                security: "WPA2".into(),
+            }
+        );
+        assert_eq!(all[2].security, "WPA2 WPA3");
+        assert_eq!(all[3].ssid, r"Attic: up\down");
+        assert_eq!((all[3].freq_mhz, all[3].signal), (2412, 70));
+        assert_eq!(all[3].security, "");
+        assert!(parse_networks("").is_empty());
+    }
+
+    #[test]
+    fn reach_goes_by_the_band() {
+        let all = parse_networks(NETWORKS);
+        assert_eq!(reach(&all, "Home"), Reach::Joinable, "on both bands");
+        assert_eq!(reach(&all, "Home-5G"), Reach::WrongBand);
+        assert_eq!(reach(&all, r"Attic: up\down"), Reach::Joinable);
+        assert_eq!(reach(&all, "home"), Reach::NotVisible, "case matters");
+        assert_eq!(reach(&[], "Home"), Reach::NotVisible);
+    }
+
+    #[test]
+    fn joinable_names_are_strongest_first() {
+        assert_eq!(
+            joinable_ssids(&parse_networks(NETWORKS)),
+            ["Home", r"Attic: up\down"]
+        );
     }
 
     #[test]

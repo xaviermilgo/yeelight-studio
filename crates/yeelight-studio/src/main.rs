@@ -4,6 +4,7 @@
 //! yeelight-studio                    control the light on this network
 //! yeelight-studio --demo             a light that lives in memory; no network at all
 //! yeelight-studio --demo-setup       the same, starting with the setup sequence
+//! yeelight-studio --demo-setup-5ghz  the same, with this computer on a 5 GHz network
 //! yeelight-studio --screenshot DIR   save the review screenshots into DIR and exit
 //! yeelight-studio --reduced-motion   no easing or bloom (also YEELIGHT_REDUCED_MOTION=1)
 //! yeelight-studio --toggle           turn the light on or off
@@ -29,6 +30,7 @@ mod setup;
 mod theme;
 mod tray;
 mod ui;
+mod wifi;
 mod window;
 mod worker;
 
@@ -46,11 +48,12 @@ use crate::tray::TrayEvent;
 use crate::worker::{Connector, LanConnector, Waker};
 
 const USAGE: &str = "\
-Usage: yeelight-studio [--demo | --demo-setup | --screenshot DIR] [--reduced-motion]
-                       [--toggle | --quit] [--no-menu-entry]
+Usage: yeelight-studio [--demo | --demo-setup | --demo-setup-5ghz | --screenshot DIR]
+                       [--reduced-motion] [--toggle | --quit] [--no-menu-entry]
 
   --demo             run against a light that lives in memory (no network)
   --demo-setup       as --demo, starting with the setup sequence
+  --demo-setup-5ghz  as --demo-setup, with this computer on a 5 GHz network
   --screenshot DIR   save one PNG per review state into DIR, then exit
   --reduced-motion   change colours instantly (or set YEELIGHT_REDUCED_MOTION=1)
   --toggle           turn the light on or off, starting the app if needed
@@ -74,6 +77,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         match arg.as_str() {
             "--demo" => out.demo = Some(Scenario::Connected),
             "--demo-setup" => out.demo = Some(Scenario::Setup),
+            "--demo-setup-5ghz" => out.demo = Some(Scenario::Setup5Ghz),
             "--reduced-motion" => out.reduced_motion = true,
             "--toggle" | "--quit" => {
                 let command = if arg == "--quit" {

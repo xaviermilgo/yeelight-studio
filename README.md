@@ -7,7 +7,7 @@ Everything stays on your own network. You do not need a cloud account or the pho
 
 <img src="docs/screenshots/on-warm-dim.png" width="320" alt="The Yeelight Studio window at 12 percent and 2700 K: the whole window is tinted warm brown to match the light, with the Warmth and Colour ribbons, Follow daylight and Colour flow switches, and the scene dots along the bottom">
 
-<img src="docs/screenshots/on-color-red.png" width="200" alt="The window turned red, showing the light set to #FF0000 at 100 percent"> <img src="docs/screenshots/off.png" width="200" alt="The window in dark blue with a large Off, when the light is switched off"> <img src="docs/screenshots/setup-wifi-step.png" width="200" alt="The Set up your light screen: step 1 Find the light is done, step 2 Put it on your Wi-Fi shows the network name, a hidden password and the Connect light to Wi-Fi button">
+<img src="docs/screenshots/on-color-red.png" width="200" alt="The window turned red, showing the light set to #FF0000 at 100 percent"> <img src="docs/screenshots/off.png" width="200" alt="The window in dark blue with a large Off, when the light is switched off"> <img src="docs/screenshots/setup-wifi-step.png" width="200" alt="The Set up your light screen: step 1 Find the light is done, step 2 Put it on your Wi-Fi shows the chosen network, a hidden password and the Connect light to Wi-Fi button">
 
 ## What you need
 
@@ -41,13 +41,14 @@ If your bulb already has "LAN control" switched on, open the app and it finds th
 If not, the app shows "Set up your light" with three steps:
 
 1. Find the light. Switch it on at the wall. A new or reset light opens its own network within a minute.
-   If it does not, put it in pairing mode by switching it off and on about five times.
-2. Put it on your Wi-Fi. The app fills in the network this computer uses, if it can. Check it, then press "Connect light to Wi-Fi".
+   If it does not, reset it: switch it off and on five times, about two seconds each, until it pulses colours.
+2. Put it on your Wi-Fi. Pick a network and type its password; the app fills both in when the light can join the network this computer uses. Then press "Connect light to Wi-Fi".
    Your computer leaves your Wi-Fi for about a minute while it talks to the light.
 3. Connect. The app waits for the light to answer on your Wi-Fi.
 
 The app also switches on LAN control for you. This step needs NetworkManager (`nmcli`).
-The bulb only works on 2.4 GHz Wi-Fi, so give it a 2.4 GHz network.
+The bulb only works on 2.4 GHz Wi-Fi, so the app offers only 2.4 GHz networks.
+If the bulb got the wrong network or password, it disappears. Reset it as in step 1, then press "Search again".
 
 ## Use the app
 

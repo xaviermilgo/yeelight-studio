@@ -13,6 +13,7 @@
 pub mod miio;
 pub mod nmcli;
 
+use std::fmt;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -22,6 +23,7 @@ use crate::backend::LightBackend;
 use crate::config::Config;
 use crate::lan::LanBulb;
 use crate::types::{Error, LightState, Power, Result};
+use nmcli::{Reach, VisibleNetwork};
 
 /// Attempts made by [`wait_and_connect`] before giving up.
 pub const WAIT_TRIES: u32 = 10;
@@ -48,12 +50,22 @@ pub enum DetectedState {
 }
 
 /// The Wi-Fi this machine is on, for one-click provisioning.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WifiCreds {
     pub ssid: String,
     /// `None` when NetworkManager would not reveal the saved PSK (keyring or
     /// polkit refusal, or an open network); the UI then asks for it.
     pub password: Option<String>,
+}
+
+/// Leaves the password out, so that no log line can contain it.
+impl fmt::Debug for WifiCreds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WifiCreds")
+            .field("ssid", &self.ssid)
+            .field("password", &self.password.as_ref().map(|_| "(hidden)"))
+            .finish()
+    }
 }
 
 /// What [`provision`] did, for display.
@@ -75,6 +87,7 @@ pub struct ProvisionOutcome {
 trait System: Send + Sync + 'static {
     fn saved_ip(&self) -> Option<Ipv4Addr>;
     fn find_bulb_ap(&self) -> Result<Option<String>>;
+    fn visible_networks(&self) -> Result<Vec<VisibleNetwork>>;
     fn current_ssid(&self) -> Result<Option<String>>;
     fn active_wifi_connection(&self) -> Result<Option<String>>;
     fn connection_psk(&self, connection: &str) -> Result<Option<String>>;
@@ -100,6 +113,9 @@ impl System for Host {
     }
     fn find_bulb_ap(&self) -> Result<Option<String>> {
         nmcli::find_bulb_ap()
+    }
+    fn visible_networks(&self) -> Result<Vec<VisibleNetwork>> {
+        nmcli::visible_networks()
     }
     fn current_ssid(&self) -> Result<Option<String>> {
         nmcli::current_ssid()
@@ -192,6 +208,16 @@ fn current_wifi_creds_with(sys: &dyn System) -> Result<Option<WifiCreds>> {
 // Provisioning
 // ---------------------------------------------------------------------------
 
+/// Refuse a network that is in range but not on 2.4 GHz: the bulb would
+/// accept its details, restart, and never be seen again. One that is not
+/// visible passes, since it may be hidden.
+pub fn check_network(networks: &[VisibleNetwork], ssid: &str) -> Result<()> {
+    match nmcli::reach(networks, ssid) {
+        Reach::WrongBand => Err(Error::WrongBand { ssid: ssid.into() }),
+        Reach::Joinable | Reach::NotVisible => Ok(()),
+    }
+}
+
 /// Delays used by [`provision`]; shortened in tests.
 #[derive(Debug, Clone, Copy)]
 struct Timing {
@@ -205,10 +231,13 @@ const REAL_TIMING: Timing = Timing {
 };
 
 /// One-shot provisioning, mirroring the legacy `setup.sh` flow:
-/// find the bulb AP → remember the current Wi-Fi → join the AP → MiIO
+/// [`check_network`] → find the bulb AP → remember the current Wi-Fi → join the AP → MiIO
 /// handshake, `set_ps cfg_lan_ctrl 1`, then `miIO.config_router` exactly
 /// once → rejoin the original Wi-Fi (always, via a guard, plus a
 /// [`WATCHDOG_TIMEOUT`] watchdog) → save `ssid` to the config.
+///
+/// Errors with [`crate::Error::WrongBand`], before anything is changed or
+/// sent, when the bulb could not join `ssid`.
 ///
 /// Errors with [`crate::Error::Provision`] (user-facing message) when no AP
 /// is visible or a step fails; the original Wi-Fi is restored either way.
@@ -233,12 +262,14 @@ fn provision_with<S: System>(
         ));
     }
 
+    check_network(&sys.visible_networks()?, ssid)?;
+
     // Nothing below changes this machine's network until the AP is joined.
     let ap_ssid = sys.find_bulb_ap()?.ok_or_else(|| {
         Error::Provision(
             "The bulb's setup network (yeelink-light-…) is not visible. Put the \
-             bulb into pairing mode by switching it off and on about five times, \
-             then scan again."
+             bulb into pairing mode by switching it off and on five times, about \
+             two seconds each, until it pulses colours, then search again."
                 .into(),
         )
     })?;
@@ -488,6 +519,7 @@ mod tests {
     struct Fake {
         saved_ip: Option<Ipv4Addr>,
         bulb_ap: Mutex<Option<Result<Option<String>>>>,
+        networks: Vec<VisibleNetwork>,
         current_ssid: Option<String>,
         active_connection: Option<String>,
         psk: Mutex<Option<Result<Option<String>>>>,
@@ -522,6 +554,9 @@ mod tests {
         fn find_bulb_ap(&self) -> Result<Option<String>> {
             self.record("find_bulb_ap".into());
             self.bulb_ap.lock().unwrap().take().unwrap_or(Ok(None))
+        }
+        fn visible_networks(&self) -> Result<Vec<VisibleNetwork>> {
+            Ok(self.networks.clone())
         }
         fn current_ssid(&self) -> Result<Option<String>> {
             Ok(self.current_ssid.clone())
@@ -679,6 +714,16 @@ mod tests {
         assert_eq!(current_wifi_creds_with(&Fake::default()).unwrap(), None);
     }
 
+    #[test]
+    fn creds_are_printed_without_the_password() {
+        let creds = WifiCreds {
+            ssid: "Home".into(),
+            password: Some("s3cret".into()),
+        };
+        let text = format!("{creds:?}");
+        assert!(text.contains("Home") && !text.contains("s3cret"), "{text}");
+    }
+
     // -- provision -----------------------------------------------------------
 
     const AP: &str = "yeelink-light-color1_miapabcd";
@@ -769,6 +814,9 @@ mod tests {
             }
             fn find_bulb_ap(&self) -> Result<Option<String>> {
                 self.0.find_bulb_ap()
+            }
+            fn visible_networks(&self) -> Result<Vec<VisibleNetwork>> {
+                self.0.visible_networks()
             }
             fn current_ssid(&self) -> Result<Option<String>> {
                 self.0.current_ssid()
@@ -863,6 +911,51 @@ mod tests {
             .filter(|c| c.starts_with("connect"))
             .collect();
         assert_eq!(connects, [format!("connect {AP}")]);
+    }
+
+    /// `Home` on both bands and `Home-5G` on 5 GHz only.
+    fn two_bands() -> Vec<VisibleNetwork> {
+        nmcli::parse_networks(
+            "yes:Home-5G:5765 MHz:90:WPA2\nno:Home:5180 MHz:80:WPA2\nno:Home:2437 MHz:55:WPA2\n",
+        )
+    }
+
+    #[test]
+    fn provision_refuses_a_5ghz_network_before_touching_anything() {
+        let fake = Arc::new(Fake {
+            networks: two_bands(),
+            ..provisionable()
+        });
+        let mut lines = 0;
+        let err = provision_with(
+            Arc::clone(&fake),
+            "Home-5G",
+            "pw",
+            &mut |_| lines += 1,
+            FAST,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::WrongBand { ssid } if ssid == "Home-5G"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("2.4 GHz"), "{err}");
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        assert_eq!(lines, 0);
+    }
+
+    #[test]
+    fn provision_accepts_a_name_on_both_bands_and_a_hidden_one() {
+        for ssid in ["Home", "Hidden"] {
+            let fake = Arc::new(Fake {
+                networks: two_bands(),
+                ..provisionable()
+            });
+            provision_with(Arc::clone(&fake), ssid, "pw", &mut |_| {}, FAST).unwrap();
+            assert!(fake
+                .calls()
+                .contains(&format!("provision 192.168.4.1 {ssid}")));
+        }
     }
 
     #[test]

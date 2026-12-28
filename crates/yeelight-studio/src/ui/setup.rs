@@ -7,9 +7,10 @@ use super::controls::{self, Kind, Look};
 use crate::app::{Conn, Studio};
 use crate::setup::{steps, Stage, Status};
 use crate::theme;
+use crate::wifi::{Choice, Verdict};
 
-pub fn ssid_id() -> Id {
-    Id::new("wifi-ssid")
+pub fn network_id() -> Id {
+    Id::new("wifi-network")
 }
 
 pub fn setup(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
@@ -22,52 +23,56 @@ pub fn setup(ui: &mut Ui, look: &Look, studio: &mut Studio, rect: Rect) {
             .max_rect(rect)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    let output = egui::ScrollArea::vertical()
+    let mut area = egui::ScrollArea::vertical()
         .id_salt("setup")
-        .auto_shrink([false, false])
-        .show(&mut child, |ui| {
-            ui.set_width(rect.width());
-            ui.spacing_mut().item_spacing.y = 4.0;
-            controls::text(ui, "Set up your light", theme::title(), p.fg);
-            // The shortest windows go straight to the steps, so the first
-            // one's button is in sight.
-            if rect.height() >= 340.0 {
-                ui.add_space(4.0);
-                controls::para(
-                    ui,
-                    "Yeelight Studio can't reach your light yet. Three steps get it going.",
-                    theme::body(),
-                    p.muted,
-                );
-                ui.add_space(22.0);
-            } else {
-                ui.add_space(12.0);
-            }
-
-            let shown = steps(
-                &stage,
-                studio.pairing_network.as_deref(),
-                studio.provisioned,
+        .auto_shrink([false, false]);
+    if let Some(offset) = studio.pinned_scroll {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let output = area.show(&mut child, |ui| {
+        ui.set_width(rect.width());
+        ui.spacing_mut().item_spacing.y = 4.0;
+        controls::text(ui, "Set up your light", theme::title(), p.fg);
+        // The shortest windows go straight to the steps, so the first
+        // one's button is in sight.
+        if rect.height() >= 340.0 {
+            ui.add_space(4.0);
+            controls::para(
+                ui,
+                "Yeelight Studio can't reach your light yet. Three steps get it going.",
+                theme::body(),
+                p.muted,
             );
-            for (i, step) in shown.iter().enumerate() {
-                step_view(ui, look, studio, &stage, i, step);
-                ui.add_space(20.0);
-            }
+            ui.add_space(22.0);
+        } else {
+            ui.add_space(12.0);
+        }
 
-            let label = if studio.setup_details_open {
-                "Hide details"
-            } else {
-                "Show details"
-            };
-            if controls::button(ui, look, label, Kind::Quiet, true).clicked() {
-                studio.setup_details_open = !studio.setup_details_open;
-            }
-            if studio.setup_details_open {
-                ui.add_space(6.0);
-                log_lines(ui, look, studio, 12);
-            }
-            super::follow_focus(ui, look);
-        });
+        let shown = steps(
+            &stage,
+            studio.pairing_network.as_deref(),
+            studio.provisioned,
+            &studio.wifi,
+        );
+        for (i, step) in shown.iter().enumerate() {
+            step_view(ui, look, studio, &stage, i, step);
+            ui.add_space(20.0);
+        }
+
+        let label = if studio.setup_details_open {
+            "Hide details"
+        } else {
+            "Show details"
+        };
+        if controls::button(ui, look, label, Kind::Quiet, true).clicked() {
+            studio.setup_details_open = !studio.setup_details_open;
+        }
+        if studio.setup_details_open {
+            ui.add_space(6.0);
+            log_lines(ui, look, studio, 12);
+        }
+        super::follow_focus(ui, look);
+    });
     controls::fade_scrolled(ui, look, &output);
 }
 
@@ -137,6 +142,12 @@ fn step_view(
                         studio.search_again();
                     }
                 }
+                (1, Stage::NeverJoined) => {
+                    ui.add_space(10.0);
+                    if controls::button(ui, look, "Search again", Kind::Primary, true).clicked() {
+                        studio.search_again();
+                    }
+                }
                 (1, Stage::NeedsWifi { .. } | Stage::ProvisionFailed(_)) => {
                     ui.add_space(10.0);
                     wifi_form(ui, look, studio);
@@ -150,6 +161,10 @@ fn step_view(
                     }
                 }
                 _ => {}
+            }
+            if let Some(aside) = &step.aside {
+                ui.add_space(10.0);
+                controls::para(ui, aside, theme::small(), p.muted);
             }
         });
     });
@@ -165,26 +180,51 @@ fn wifi_form(ui: &mut Ui, look: &Look, studio: &mut Studio) {
     } else {
         width
     };
+    let names = studio.wifi.names();
+    let mut options: Vec<&str> = names.iter().map(String::as_str).collect();
+    options.push("Other…");
+    let chosen = match studio.wifi.choice() {
+        Choice::None => None,
+        Choice::Listed(name) => names.iter().position(|n| n == name),
+        Choice::Other => Some(names.len()),
+    };
     field_row(ui, look, "Network", label_w, beside, |ui| {
-        controls::line_edit(
-            ui,
-            look,
-            ssid_id(),
-            &mut studio.wifi_ssid,
-            "Your Wi-Fi's name",
-            field_w,
-            false,
-            theme::body(),
-        );
+        let hint = "Pick a network";
+        let id = network_id();
+        let picked = controls::choice(ui, look, id, "Network", chosen, hint, &options, field_w);
+        if let Some(i) = picked {
+            let choice = names.get(i).cloned().map_or(Choice::Other, Choice::Listed);
+            studio.wifi.choose(choice);
+        }
     });
+    if *studio.wifi.choice() == Choice::Other {
+        ui.add_space(6.0);
+        field_row(ui, look, "Name", label_w, beside, |ui| {
+            controls::line_edit(
+                ui,
+                look,
+                Id::new("wifi-name"),
+                &mut studio.wifi.typed,
+                "Your Wi-Fi's name",
+                field_w,
+                false,
+                theme::body(),
+            );
+        });
+    }
+    let verdict = studio.wifi.verdict();
+    if let Verdict::Unchecked(why) | Verdict::Refused(why) = verdict {
+        ui.add_space(4.0);
+        controls::para(ui, why, theme::small(), look.p.fg);
+    }
     ui.add_space(6.0);
     field_row(ui, look, "Password", label_w, beside, |ui| {
         controls::line_edit(
             ui,
             look,
             Id::new("wifi-password"),
-            &mut studio.wifi_password,
-            "Leave empty for an open network",
+            &mut studio.wifi.password,
+            "Empty if there's none",
             field_w - 50.0,
             !studio.show_password,
             theme::body(),
@@ -195,9 +235,15 @@ fn wifi_form(ui: &mut Ui, look: &Look, studio: &mut Studio) {
         }
     });
     ui.add_space(14.0);
-    let ready = !studio.wifi_ssid.trim().is_empty();
+    let ready = matches!(verdict, Verdict::Fine | Verdict::Unchecked(_));
     if controls::button(ui, look, "Connect light to Wi-Fi", Kind::Primary, ready).clicked() {
         studio.provision();
+    }
+    if *studio.wifi.choice() == Choice::None {
+        ui.add_space(4.0);
+        if controls::button(ui, look, "Look again", Kind::Quiet, true).clicked() {
+            studio.search_again();
+        }
     }
 }
 

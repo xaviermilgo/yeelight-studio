@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use yeelight_core::chrono::NaiveTime;
+use yeelight_core::provision::{check_network, nmcli::VisibleNetwork};
 use yeelight_core::{
     BulbInfo, ColorMode, DetectedState, Error, Flow, LightBackend, LightState, MockBulb, Power,
     ProvisionOutcome, Result, Rgb, Scene, WifiCreds,
@@ -22,6 +23,8 @@ pub const DEMO_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 40);
 /// An invented home network.
 pub const DEMO_SSID: &str = "Larkspur Lane";
 pub const DEMO_PASSWORD: &str = "lantern-path-42";
+/// The same router's network for 5 GHz only.
+pub const DEMO_SSID_5GHZ: &str = "Larkspur Lane 5G";
 /// An invented pairing network, in the shape real ones have.
 pub const DEMO_PAIRING_NETWORK: &str = "yeelink-light-color1_miap7C2E";
 
@@ -108,15 +111,51 @@ pub enum Scenario {
     /// Found straight away.
     Connected,
     /// Walks through setup: the light is only visible as a pairing
-    /// network, takes the Wi-Fi details, then appears.
+    /// network, takes the Wi-Fi details, then appears if they are those of
+    /// [`DEMO_SSID`]. Given any other network it never does.
     Setup,
+    /// The same with this computer on a 5 GHz network.
+    Setup5Ghz,
+}
+
+/// The Wi-Fi this computer uses in the demo.
+pub fn demo_creds(scenario: Scenario) -> WifiCreds {
+    let ssid = match scenario {
+        Scenario::Setup5Ghz => DEMO_SSID_5GHZ,
+        Scenario::Connected | Scenario::Setup => DEMO_SSID,
+    };
+    WifiCreds {
+        ssid: ssid.to_owned(),
+        password: Some(DEMO_PASSWORD.to_owned()),
+    }
+}
+
+/// The networks in range in the demo.
+pub fn demo_networks(scenario: Scenario) -> Vec<VisibleNetwork> {
+    let current = demo_creds(scenario).ssid;
+    [
+        (DEMO_SSID_5GHZ, 5180, 88),
+        (DEMO_SSID, 2437, 81),
+        ("Juniper Cottage", 2412, 47),
+        ("The Old Post Office upstairs", 2462, 35),
+        (DEMO_PAIRING_NETWORK, 2437, 92),
+    ]
+    .map(|(ssid, freq_mhz, signal)| VisibleNetwork {
+        ssid: ssid.to_owned(),
+        active: ssid == current,
+        freq_mhz,
+        signal,
+        security: "WPA2".to_owned(),
+    })
+    .into()
 }
 
 /// A [`Connector`] that never touches the network.
 pub struct DemoConnector {
     scenario: Scenario,
     latency: Duration,
-    provisioned: bool,
+    /// The network the light was told to join.
+    joined: Option<String>,
     /// Pin the daylight clock (screenshots).
     pub time: Option<NaiveTime>,
 }
@@ -126,7 +165,7 @@ impl DemoConnector {
         Self {
             scenario,
             latency,
-            provisioned: false,
+            joined: None,
             time: None,
         }
     }
@@ -164,7 +203,7 @@ impl Connector for DemoConnector {
                 self.pause(300);
                 Some(Ok(self.link()))
             }
-            Scenario::Setup => None,
+            Scenario::Setup | Scenario::Setup5Ghz => None,
         }
     }
 
@@ -178,10 +217,11 @@ impl Connector for DemoConnector {
     }
 
     fn wifi_creds(&mut self) -> Result<Option<WifiCreds>> {
-        Ok(Some(WifiCreds {
-            ssid: DEMO_SSID.to_owned(),
-            password: Some(DEMO_PASSWORD.to_owned()),
-        }))
+        Ok(Some(demo_creds(self.scenario)))
+    }
+
+    fn networks(&mut self) -> Result<Vec<VisibleNetwork>> {
+        Ok(demo_networks(self.scenario))
     }
 
     fn provision(
@@ -190,12 +230,13 @@ impl Connector for DemoConnector {
         password: &str,
         progress: &mut dyn FnMut(&str),
     ) -> Result<ProvisionOutcome> {
+        check_network(&demo_networks(self.scenario), ssid)?;
         for line in [
             format!("Joining {DEMO_PAIRING_NETWORK}."),
             "Talking to the light.".to_owned(),
             "Turning on LAN control.".to_owned(),
             format!("Sending the details for {ssid}."),
-            format!("Back on {DEMO_SSID}."),
+            format!("Back on {}.", demo_creds(self.scenario).ssid),
         ] {
             progress(&line);
             self.pause(700);
@@ -205,7 +246,7 @@ impl Connector for DemoConnector {
                 "the light rejected the password, which is shorter than Wi-Fi allows".into(),
             ));
         }
-        self.provisioned = true;
+        self.joined = Some(ssid.to_owned());
         Ok(ProvisionOutcome {
             ap_ssid: DEMO_PAIRING_NETWORK.to_owned(),
             gateway: Ipv4Addr::new(192, 168, 4, 1),
@@ -216,7 +257,7 @@ impl Connector for DemoConnector {
     fn connect(&mut self, progress: &mut dyn FnMut(&str)) -> Result<Link> {
         progress("Searching the local network.");
         self.pause(900);
-        if self.provisioned || self.scenario == Scenario::Connected {
+        if self.joined.as_deref() == Some(DEMO_SSID) || self.scenario == Scenario::Connected {
             Ok(self.link())
         } else {
             Err(Error::NotFound)

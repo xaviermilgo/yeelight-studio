@@ -52,8 +52,9 @@ pub fn text(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Response {
     ui.label(egui::RichText::new(text).font(font).color(color))
 }
 
-/// Text that wraps within the available width.
+/// Text that wraps within the available width, but not inside "2.4 GHz".
 pub fn para(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Response {
+    let text = text.replace(" GHz", "\u{a0}GHz");
     ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).wrap())
 }
 
@@ -220,6 +221,125 @@ pub fn line_edit(
     ui.painter()
         .line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], stroke);
     output
+}
+
+/// One of several names: the chosen one (or `hint`) on a line like
+/// [`line_edit`]'s, opening a list. Returns the index of a newly picked one.
+#[allow(clippy::too_many_arguments)]
+pub fn choice(
+    ui: &mut Ui,
+    look: &Look,
+    id: Id,
+    label: &str,
+    chosen: Option<usize>,
+    hint: &str,
+    options: &[&str],
+    width: f32,
+) -> Option<usize> {
+    let p = look.p;
+    let one_line = |ui: &Ui, text: &str, color: Color32, width: f32| {
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(text.to_owned(), theme::body(), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        ui.painter().layout_job(job)
+    };
+
+    let shown = chosen.and_then(|i| options.get(i)).copied();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        let mut info = WidgetInfo::labeled(WidgetType::ComboBox, true, label);
+        info.current_text_value = Some(shown.unwrap_or(hint).to_owned());
+        info
+    });
+    let colour = if shown.is_some() { p.fg } else { p.muted };
+    let galley = one_line(ui, shown.unwrap_or(hint), colour, width - 22.0);
+    let painter = ui.painter();
+    let text_y = rect.center().y - galley.size().y / 2.0;
+    painter.galley(pos2(rect.left(), text_y), galley, colour);
+    let tip = pos2(rect.right() - 7.0, rect.center().y + 2.5);
+    for side in [-5.0, 5.0] {
+        painter.line_segment([tip + vec2(side, -5.0), tip], Stroke::new(1.5, p.fg));
+    }
+    let y = rect.bottom() + 1.0;
+    let line = if response.hovered() || response.has_focus() {
+        Stroke::new(2.0, p.fg)
+    } else {
+        Stroke::new(1.0, p.faint(0.55))
+    };
+    painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], line);
+    look.ring_if(ui, &response, rect, 6.0);
+
+    let list = choice_list(id);
+    let mut picked = None;
+    egui::Popup::from_toggle_button_response(&response)
+        .id(list)
+        .gap(6.0)
+        .width(width)
+        .frame(
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(1.0, p.faint(0.55)))
+                .corner_radius(8)
+                .inner_margin(vec2(0.0, 6.0)),
+        )
+        .show(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    for (i, name) in options.iter().enumerate() {
+                        let (row, response) =
+                            ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+                        let is_chosen = chosen == Some(i);
+                        response.widget_info(|| {
+                            WidgetInfo::selected(
+                                WidgetType::SelectableLabel,
+                                true,
+                                is_chosen,
+                                *name,
+                            )
+                        });
+                        let galley = one_line(ui, name, p.fg, width - 40.0);
+                        let painter = ui.painter();
+                        if response.hovered() || response.has_focus() {
+                            painter.rect_filled(row, CornerRadius::ZERO, p.faint(0.14));
+                        }
+                        if is_chosen {
+                            painter.circle_filled(
+                                pos2(row.left() + 13.0, row.center().y),
+                                3.5,
+                                p.fg,
+                            );
+                        }
+                        let text_y = row.center().y - galley.size().y / 2.0;
+                        painter.galley(pos2(row.left() + 26.0, text_y), galley, p.fg);
+                        if response.has_focus() && look.keyboard {
+                            response.scroll_to_me(None);
+                        }
+                        if response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            picked = Some(i);
+                        }
+                    }
+                });
+        });
+    if picked.is_some() {
+        egui::Popup::close_id(ui.ctx(), list);
+        // Its row, which may have had the focus, is gone.
+        response.request_focus();
+    }
+    picked
+}
+
+/// The list that belongs to the [`choice`] called `id`.
+pub fn choice_list(id: Id) -> Id {
+    id.with("list")
 }
 
 /// A thin monochrome slider. Returns the response and the new fraction

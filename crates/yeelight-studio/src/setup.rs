@@ -6,7 +6,14 @@
 
 use std::net::Ipv4Addr;
 
+use yeelight_core::provision::nmcli::VisibleNetwork;
 use yeelight_core::{Error, WifiCreds};
+
+use crate::wifi::WifiForm;
+
+/// How to make a light forget its Wi-Fi and open its own network again.
+const RESET: &str =
+    "switch it off and on five times, about two seconds each, until it pulses colours";
 
 /// A problem in the interface's voice.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +59,10 @@ pub fn explain(error: &Error, during: During) -> Notice {
         (Searching, _) => Notice::new(
             "The search stopped before it found the light.",
             "Check this computer is on your network, then search again.",
+        ),
+        (Provisioning, Error::WrongBand { .. }) => Notice::new(
+            "That network isn't on 2.4 GHz, so the light can't join it. Nothing was sent.",
+            "Pick your router's 2.4 GHz network, then press Connect light to Wi-Fi again.",
         ),
         (Provisioning, Error::Provision(message)) => Notice::new(
             &sentence(message),
@@ -122,6 +133,9 @@ pub fn cause(error: &Error) -> String {
         Error::InvalidInput(_) => "a value was out of range".to_owned(),
         Error::Command { .. } => "this computer's network settings couldn't be read".to_owned(),
         Error::Miio(_) => "the light's pairing handshake didn't finish".to_owned(),
+        Error::WrongBand { ssid } => {
+            format!("{ssid} isn't on 2.4 GHz, and the light joins no other kind")
+        }
         Error::Provision(message) => {
             let s = sentence(message);
             let mut chars = s.trim_end_matches('.').chars();
@@ -160,11 +174,15 @@ pub enum Stage {
     NeedsWifi {
         pairing_network: String,
         creds: Option<WifiCreds>,
+        networks: Vec<VisibleNetwork>,
     },
     /// Step 2 in progress.
     Provisioning,
     /// Step 2 failed.
     ProvisionFailed(Notice),
+    /// Step 2 seemed to work, but the light never appeared on the network.
+    /// It has left its own network too, so only a reset brings it back.
+    NeverJoined,
     /// Step 3 in progress.
     Connecting,
     /// Step 3 failed.
@@ -191,17 +209,25 @@ pub struct Step {
     pub line: String,
     /// The one thing to do next, if anything.
     pub next: Option<String>,
+    /// Something worth knowing, said quietly under the step's button.
+    pub aside: Option<String>,
 }
 
 /// What the three steps show for `stage`. `pairing_network` is the light's
 /// own network if one was seen earlier (it survives into later stages), and
 /// `provisioned` whether step 2 was done in this session.
-pub fn steps(stage: &Stage, pairing_network: Option<&str>, provisioned: bool) -> [Step; 3] {
+pub fn steps(
+    stage: &Stage,
+    pairing_network: Option<&str>,
+    provisioned: bool,
+    wifi: &WifiForm,
+) -> [Step; 3] {
     let found = |line: String| Step {
         title: "Find the light",
         status: Status::Done,
         line,
         next: None,
+        aside: None,
     };
     let found_line = match pairing_network {
         Some(net) => format!("Found the light's own network, {net}."),
@@ -212,6 +238,7 @@ pub fn steps(stage: &Stage, pairing_network: Option<&str>, provisioned: bool) ->
         status,
         line: line.to_owned(),
         next: next.map(str::to_owned),
+        aside: None,
     };
     let wifi_waiting = step(
         "Put it on your Wi-Fi",
@@ -260,6 +287,7 @@ pub fn steps(stage: &Stage, pairing_network: Option<&str>, provisioned: bool) ->
                         "Switch it on at the wall. A new or reset light opens its own network within a minute. The app keeps looking; search again to check for that network too."
                             .to_owned(),
                     ),
+                    aside: Some(format!("To reset a light, {RESET}.")),
                 },
                 wifi_waiting,
                 connect_waiting,
@@ -271,26 +299,23 @@ pub fn steps(stage: &Stage, pairing_network: Option<&str>, provisioned: bool) ->
                 status: Status::Failed,
                 line: n.what.clone(),
                 next: Some(n.next.clone()),
+aside: None,
             },
             wifi_waiting,
             connect_waiting,
         ],
-        Stage::NeedsWifi { creds, .. } => [
+        Stage::NeedsWifi { .. } => [
             found(found_line),
-            step(
-                "Put it on your Wi-Fi",
-                Status::YourTurn,
-                match creds {
-                    Some(WifiCreds {
-                        password: Some(_), ..
-                    }) => "These are the details this computer uses.",
-                    Some(_) => "Type the password for your network.",
-                    None => "Type your network's name and password.",
-                },
-                Some(
-                    "Your computer leaves your Wi-Fi for about a minute while it talks to the light.",
+            Step {
+                title: "Put it on your Wi-Fi",
+                status: Status::YourTurn,
+                line: wifi.line(),
+                next: None,
+                aside: Some(
+                    "Your computer leaves your Wi-Fi for about a minute while it talks to the light."
+                        .to_owned(),
                 ),
-            ),
+            },
             connect_waiting,
         ],
         Stage::Provisioning => [
@@ -310,6 +335,18 @@ pub fn steps(stage: &Stage, pairing_network: Option<&str>, provisioned: bool) ->
                 status: Status::Failed,
                 line: n.what.clone(),
                 next: Some(n.next.clone()),
+aside: None,
+            },
+            connect_waiting,
+        ],
+        Stage::NeverJoined => [
+            found(found_line),
+            Step {
+                title: "Put it on your Wi-Fi",
+                status: Status::Failed,
+                line: "The light probably couldn't join: wrong network or password.".to_owned(),
+                next: Some(format!("To start again, {RESET}. Then search again.")),
+                aside: None,
             },
             connect_waiting,
         ],
@@ -331,6 +368,7 @@ pub fn steps(stage: &Stage, pairing_network: Option<&str>, provisioned: bool) ->
                 status: Status::Failed,
                 line: n.what.clone(),
                 next: Some(n.next.clone()),
+aside: None,
             },
         ],
     }
@@ -373,6 +411,12 @@ mod tests {
             ),
             (
                 Error::Provision("no pairing network in range".into()),
+                During::Provisioning,
+            ),
+            (
+                Error::WrongBand {
+                    ssid: "Home-5G".into(),
+                },
                 During::Provisioning,
             ),
         ];
@@ -449,7 +493,8 @@ mod tests {
 
     #[test]
     fn steps_follow_the_stage() {
-        let s = steps(&Stage::Searching, None, false);
+        let wifi = WifiForm::default();
+        let s = steps(&Stage::Searching, None, false, &wifi);
         assert_eq!(
             s.map(|s| s.status),
             [Status::Working, Status::Waiting, Status::Waiting]
@@ -459,9 +504,11 @@ mod tests {
             &Stage::NeedsWifi {
                 pairing_network: "yeelink-light-color1_miap0000".into(),
                 creds: None,
+                networks: Vec::new(),
             },
             Some("yeelink-light-color1_miap0000"),
             false,
+            &wifi,
         );
         assert_eq!(
             s.clone().map(|s| s.status),
@@ -469,13 +516,28 @@ mod tests {
         );
         assert!(s[0].line.contains("yeelink-light-color1_miap0000"));
 
-        let s = steps(&Stage::Connecting, None, false);
+        let s = steps(&Stage::Connecting, None, false, &wifi);
         assert_eq!(s[1].line, "Already on your Wi-Fi.");
-        let s = steps(&Stage::ConnectFailed(Notice::new("A.", "B.")), None, true);
+        let s = steps(
+            &Stage::ConnectFailed(Notice::new("A.", "B.")),
+            None,
+            true,
+            &wifi,
+        );
         assert_eq!(
             s.clone().map(|s| s.status),
             [Status::Done, Status::Done, Status::Failed]
         );
         assert_eq!(s[2].next.as_deref(), Some("B."));
+    }
+
+    #[test]
+    fn a_light_that_is_nowhere_comes_with_the_reset() {
+        let wifi = WifiForm::default();
+        let [_, joined, _] = steps(&Stage::NeverJoined, None, true, &wifi);
+        assert_eq!(joined.status, Status::Failed);
+        assert!(joined.next.unwrap().contains("five times"));
+        let [find, ..] = steps(&Stage::NotFound { last_seen: None }, None, false, &wifi);
+        assert!(find.aside.unwrap().contains("five times"));
     }
 }
