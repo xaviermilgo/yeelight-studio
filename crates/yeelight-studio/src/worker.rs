@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use yeelight_core::chrono::NaiveTime;
+use yeelight_core::provision::nmcli::VisibleNetwork;
 use yeelight_core::{
     BulbInfo, ColorMode, DetectedState, Error, Flow, LightBackend, LightState, ProvisionOutcome,
     Result, Rgb, Scene, WifiCreds,
@@ -103,10 +104,7 @@ pub enum Command {
     /// Look for the light (step 1 of setup).
     Search,
     /// Put the light on this Wi-Fi (step 2), then connect (step 3).
-    Provision {
-        ssid: String,
-        password: String,
-    },
+    Provision(WifiCreds),
     /// Connect to a light that should already be on the LAN (step 3 again).
     Connect,
     /// The user is looking at the window: if the light is gone, try it now
@@ -238,6 +236,8 @@ pub trait Connector: Send {
     /// Where a light that [`connect`](Self::connect) didn't find may be.
     fn detect(&mut self, progress: &mut dyn FnMut(&str)) -> DetectedState;
     fn wifi_creds(&mut self) -> Result<Option<WifiCreds>>;
+    /// The Wi-Fi networks in range.
+    fn networks(&mut self) -> Result<Vec<VisibleNetwork>>;
     fn provision(
         &mut self,
         ssid: &str,
@@ -283,6 +283,10 @@ impl Connector for LanConnector {
 
     fn wifi_creds(&mut self) -> Result<Option<WifiCreds>> {
         yeelight_core::provision::current_wifi_creds()
+    }
+
+    fn networks(&mut self) -> Result<Vec<VisibleNetwork>> {
+        yeelight_core::provision::nmcli::visible_networks()
     }
 
     fn provision(
@@ -369,7 +373,7 @@ fn cost(cmd: &Command) -> usize {
         Command::Daylight(true) => 2,
         Command::Daylight(false)
         | Command::Search
-        | Command::Provision { .. }
+        | Command::Provision(_)
         | Command::Connect
         | Command::LookNow
         | Command::Window(_) => 0,
@@ -805,9 +809,17 @@ impl Worker {
                         None
                     }
                 };
+                let networks = self.connector.networks().unwrap_or_else(|e| {
+                    progress(&format!(
+                        "Couldn't list the networks in range: {}.",
+                        cause(&e)
+                    ));
+                    Vec::new()
+                });
                 self.emit(Event::Setup(Stage::NeedsWifi {
                     pairing_network: ssid,
                     creds,
+                    networks,
                 }));
                 // Retrying now would pull the form from under the user.
                 self.retry.stop();
@@ -830,7 +842,7 @@ impl Worker {
                     "The light accepted the Wi-Fi details for {}.",
                     outcome.ssid
                 ));
-                self.wait_and_connect();
+                self.wait_and_connect(true);
             }
             Err(e) => {
                 progress(&format!("Wi-Fi setup stopped: {}.", cause(&e)));
@@ -842,7 +854,8 @@ impl Worker {
         }
     }
 
-    fn wait_and_connect(&mut self) {
+    /// `sent`: the light has only just been given its Wi-Fi details.
+    fn wait_and_connect(&mut self, sent: bool) {
         let mut progress = self.progress_sink();
         self.emit(Event::Setup(Stage::Connecting));
         match self.connector.wait_and_connect(&mut progress) {
@@ -850,10 +863,12 @@ impl Worker {
             Err(e) if e.is_silence() => self.silent(&e, true),
             Err(e) => {
                 progress(&format!("Connecting stopped: {}.", cause(&e)));
-                self.emit(Event::Setup(Stage::ConnectFailed(explain(
-                    &e,
-                    During::Connecting,
-                ))));
+                let stage = if sent && matches!(e, Error::NotFound) {
+                    Stage::NeverJoined
+                } else {
+                    Stage::ConnectFailed(explain(&e, During::Connecting))
+                };
+                self.emit(Event::Setup(stage));
                 self.absent();
             }
         }
@@ -889,13 +904,13 @@ impl Worker {
                 self.done = seq;
                 return false;
             }
-            Command::Provision { ssid, password } => {
-                self.provision(&ssid, &password);
+            Command::Provision(creds) => {
+                self.provision(&creds.ssid, creds.password.as_deref().unwrap_or_default());
                 self.done = seq;
                 return false;
             }
             Command::Connect => {
-                self.wait_and_connect();
+                self.wait_and_connect(false);
                 self.done = seq;
                 return false;
             }
@@ -1178,6 +1193,9 @@ mod tests {
         fn wifi_creds(&mut self) -> Result<Option<WifiCreds>> {
             Ok(None)
         }
+        fn networks(&mut self) -> Result<Vec<VisibleNetwork>> {
+            Ok(Vec::new())
+        }
         fn provision(
             &mut self,
             _: &str,
@@ -1321,6 +1339,9 @@ mod tests {
         }
         fn wifi_creds(&mut self) -> Result<Option<WifiCreds>> {
             Ok(None)
+        }
+        fn networks(&mut self) -> Result<Vec<VisibleNetwork>> {
+            Ok(Vec::new())
         }
         fn provision(
             &mut self,

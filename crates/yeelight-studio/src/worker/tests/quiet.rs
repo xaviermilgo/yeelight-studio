@@ -69,6 +69,9 @@ impl Connector for SimConnector {
     fn wifi_creds(&mut self) -> Result<Option<WifiCreds>> {
         Ok(None)
     }
+    fn networks(&mut self) -> Result<Vec<VisibleNetwork>> {
+        Ok(Vec::new())
+    }
     fn provision(&mut self, _: &str, _: &str, _: &mut dyn FnMut(&str)) -> Result<ProvisionOutcome> {
         Err(Error::Provision("not in tests".into()))
     }

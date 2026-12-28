@@ -23,6 +23,7 @@ use crate::field::{self, FieldAnimator};
 use crate::model::{Coalescer, Ended, Held, Rhythm, RhythmEffect, Touched, SEND_INTERVAL};
 use crate::setup::Stage;
 use crate::tray::{TrayEvent, TrayHandle};
+use crate::wifi::WifiForm;
 use crate::worker::{Command, Event, WorkerHandle};
 
 /// How long a note stays in place.
@@ -103,8 +104,7 @@ pub struct Studio {
     pub conn: Conn,
     pub pairing_network: Option<String>,
     pub provisioned: bool,
-    pub wifi_ssid: String,
-    pub wifi_password: String,
+    pub wifi: WifiForm,
     pub log: VecDeque<String>,
     pub last_heard: Option<Instant>,
 
@@ -133,6 +133,8 @@ pub struct Studio {
 
     /// Screenshots pin the flow's phase so the image is repeatable.
     pub pinned_flow_phase: Option<Duration>,
+    /// Screenshots pin how far the setup sequence is scrolled.
+    pub pinned_scroll: Option<f32>,
     /// Screenshots pin the time of day for the daylight horizon.
     pub clock: Option<NaiveTime>,
 }
@@ -163,8 +165,7 @@ impl Studio {
             conn: Conn::Setup(Stage::Searching),
             pairing_network: None,
             provisioned: false,
-            wifi_ssid: String::new(),
-            wifi_password: String::new(),
+            wifi: WifiForm::default(),
             log: VecDeque::new(),
             last_heard: None,
             rhythm: Rhythm::Still,
@@ -185,6 +186,7 @@ impl Studio {
             had_focus: None,
             tray_shown: None,
             pinned_flow_phase: None,
+            pinned_scroll: None,
             clock: None,
         }
     }
@@ -503,14 +505,9 @@ impl Studio {
     }
 
     pub fn provision(&mut self) {
-        let ssid = self.wifi_ssid.trim().to_owned();
-        if ssid.is_empty() {
-            return;
+        if let Some(creds) = self.wifi.to_send() {
+            self.worker.send(Command::Provision(creds));
         }
-        self.worker.send(Command::Provision {
-            ssid,
-            password: self.wifi_password.clone(),
-        });
     }
 
     /// The user has turned to the window: if the light is gone, look for it
@@ -619,17 +616,11 @@ impl Studio {
                 if let Stage::NeedsWifi {
                     pairing_network,
                     creds,
+                    networks,
                 } = &stage
                 {
                     self.pairing_network = Some(pairing_network.clone());
-                    if let Some(creds) = creds {
-                        if self.wifi_ssid.is_empty() {
-                            self.wifi_ssid = creds.ssid.clone();
-                        }
-                        if self.wifi_password.is_empty() {
-                            self.wifi_password = creds.password.clone().unwrap_or_default();
-                        }
-                    }
+                    self.wifi.refresh(networks.clone(), creds.clone());
                 }
                 if stage == Stage::Connecting
                     && matches!(self.conn, Conn::Setup(Stage::Provisioning))
@@ -806,7 +797,8 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::{DemoConnector, Scenario};
+    use crate::mock::{self, DemoConnector, Scenario};
+    use crate::wifi::Choice;
     use crate::worker::{self, Waker};
     use std::sync::mpsc;
 
@@ -869,6 +861,45 @@ mod tests {
             matches!(s.conn, Conn::Setup(Stage::NeedsWifi { .. }))
         });
         assert!(!studio.toggle_on_connect);
+    }
+
+    fn at_wifi_step(s: &Studio) -> bool {
+        matches!(s.conn, Conn::Setup(Stage::NeedsWifi { .. }))
+    }
+
+    #[test]
+    fn setup_fills_in_a_network_the_light_can_join() {
+        let mut studio = studio(Scenario::Setup);
+        pump_until(&mut studio, "the form", at_wifi_step);
+        assert_eq!(studio.wifi.ssid(), mock::DEMO_SSID);
+        studio.provision();
+        pump_until(&mut studio, "connection", Studio::connected);
+    }
+
+    #[test]
+    fn a_light_that_never_joins_can_be_set_up_again() {
+        let mut studio = studio(Scenario::Setup5Ghz);
+        pump_until(&mut studio, "the form", at_wifi_step);
+        assert_eq!(studio.wifi.choice(), &Choice::None);
+        assert_eq!(studio.wifi.password, "");
+        let before = studio.worker.send(Command::LookNow);
+        studio.provision();
+        assert_eq!(studio.worker.send(Command::LookNow), before + 1, "sent");
+
+        studio.wifi.choose(Choice::Listed("Juniper Cottage".into()));
+        studio.wifi.password = "not-the-one".into();
+        studio.provision();
+        pump_until(&mut studio, "the light to be given up on", |s| {
+            s.conn == Conn::Setup(Stage::NeverJoined)
+        });
+        assert!(studio.log.iter().all(|l| !l.contains("not-the-one")));
+
+        studio.search_again();
+        pump_until(&mut studio, "the form again", at_wifi_step);
+        studio.wifi.choose(Choice::Listed(mock::DEMO_SSID.into()));
+        studio.wifi.password = mock::DEMO_PASSWORD.into();
+        studio.provision();
+        pump_until(&mut studio, "connection", Studio::connected);
     }
 
     /// Requests to look for the light sent to the worker while `f` runs.

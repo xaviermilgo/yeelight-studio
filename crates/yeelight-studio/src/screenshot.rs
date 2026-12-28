@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, vec2, Context, UserData, ViewportCommand};
 use yeelight_core::chrono::NaiveTime;
-use yeelight_core::{BulbInfo, Error, Preferences, Rgb, Scene, WifiCreds};
+use yeelight_core::{BulbInfo, Error, Preferences, Rgb, Scene};
 
 use crate::app::{Conn, Studio};
 use crate::mock::{self, DemoConnector, Scenario};
 use crate::setup::{explain, During, Stage};
-use crate::ui::light;
+use crate::ui::{controls, light, setup};
+use crate::wifi::Choice;
 use crate::window::{DEFAULT_SIZE, MIN_SIZE};
 use crate::worker::{self, Waker};
 
@@ -34,6 +35,9 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 fn evening() -> NaiveTime {
     NaiveTime::from_hms_opt(19, 40, 0).expect("valid time")
 }
+
+/// The shot with the list of networks open.
+const NETWORK_LIST: &str = "setup-wifi-list";
 
 struct Shot {
     name: &'static str,
@@ -58,17 +62,30 @@ const fn sized(
 }
 
 /// The light's own network is in range and wants the home Wi-Fi's details.
-fn wifi_step(s: &mut Studio) {
+fn wifi_step(s: &mut Studio, scenario: Scenario) {
+    let creds = Some(mock::demo_creds(scenario));
+    let networks = mock::demo_networks(scenario);
     s.pairing_network = Some(mock::DEMO_PAIRING_NETWORK.to_owned());
-    s.wifi_ssid = mock::DEMO_SSID.to_owned();
-    s.wifi_password = mock::DEMO_PASSWORD.to_owned();
+    s.wifi.refresh(networks.clone(), creds.clone());
     s.conn = Conn::Setup(Stage::NeedsWifi {
         pairing_network: mock::DEMO_PAIRING_NETWORK.to_owned(),
-        creds: Some(WifiCreds {
-            ssid: mock::DEMO_SSID.to_owned(),
-            password: Some(mock::DEMO_PASSWORD.to_owned()),
-        }),
+        creds,
+        networks,
     });
+}
+
+/// The same with a name typed under "Other…".
+fn typed_network(s: &mut Studio, name: &str) {
+    wifi_step(s, Scenario::Setup);
+    s.wifi.choose(Choice::Other);
+    s.wifi.typed = name.to_owned();
+    s.wifi.password = mock::DEMO_PASSWORD.to_owned();
+}
+
+/// The light took the details and was never seen again.
+fn never_joined(s: &mut Studio) {
+    s.pairing_network = Some(mock::DEMO_PAIRING_NETWORK.to_owned());
+    s.conn = Conn::Setup(Stage::NeverJoined);
 }
 
 /// The connection details with a few lines of log.
@@ -150,11 +167,24 @@ fn shots() -> Vec<Shot> {
                 During::Connecting,
             )));
         }),
-        shot("setup-wifi-step", |s, _, _| wifi_step(s)),
+        shot("setup-wifi-step", |s, _, _| wifi_step(s, Scenario::Setup)),
+        shot(NETWORK_LIST, |s, _, _| wifi_step(s, Scenario::Setup)),
+        shot("setup-wifi-5ghz", |s, _, _| {
+            wifi_step(s, Scenario::Setup5Ghz);
+        }),
+        shot("setup-wifi-refused", |s, _, _| {
+            typed_network(s, mock::DEMO_SSID_5GHZ);
+        }),
+        shot("setup-wifi-unchecked", |s, _, _| {
+            typed_network(s, "Larkspur attic");
+        }),
+        shot("setup-never-joined", |s, _, _| never_joined(s)),
         shot("setup-error", |s, _, _| {
             s.pairing_network = Some(mock::DEMO_PAIRING_NETWORK.to_owned());
-            s.wifi_ssid = mock::DEMO_SSID.to_owned();
-            s.wifi_password = mock::DEMO_PASSWORD.to_owned();
+            s.wifi.refresh(
+                mock::demo_networks(Scenario::Setup),
+                Some(mock::demo_creds(Scenario::Setup)),
+            );
             s.setup_details_open = true;
             s.log.clear();
             for line in [
@@ -202,7 +232,28 @@ fn shots() -> Vec<Shot> {
         sized("smallest-window-setup", MIN_SIZE, |s, _, _| {
             s.conn = Conn::Setup(Stage::NotFound { last_seen: None });
         }),
-        sized("smallest-window-wifi", MIN_SIZE, |s, _, _| wifi_step(s)),
+        sized("smallest-window-wifi", MIN_SIZE, |s, _, _| {
+            wifi_step(s, Scenario::Setup);
+        }),
+        sized("smallest-window-wifi-form", MIN_SIZE, |s, _, _| {
+            wifi_step(s, Scenario::Setup);
+            s.pinned_scroll = Some(110.0);
+        }),
+        sized("smallest-window-wifi-5ghz", MIN_SIZE, |s, _, _| {
+            wifi_step(s, Scenario::Setup5Ghz);
+            s.pinned_scroll = Some(110.0);
+        }),
+        sized("smallest-window-wifi-refused", MIN_SIZE, |s, _, _| {
+            typed_network(s, mock::DEMO_SSID_5GHZ);
+            s.pinned_scroll = Some(170.0);
+        }),
+        sized("smallest-window-never-joined", MIN_SIZE, |s, _, _| {
+            never_joined(s);
+        }),
+        sized("smallest-window-never-joined-end", MIN_SIZE, |s, _, _| {
+            never_joined(s);
+            s.pinned_scroll = Some(110.0);
+        }),
         sized("wide-window", [1280.0, 800.0], |s, _, _| {
             s.apply_scene(&Scene::ct("", 4300, 75));
         }),
@@ -278,6 +329,9 @@ impl Script {
         studio.room_edit = None;
         studio.hex_edit = None;
         studio.pinned_flow_phase = None;
+        // Unpinned, the sequence would stay where the last shot left it.
+        studio.pinned_scroll = Some(0.0);
+        studio.wifi = Default::default();
     }
 
     pub fn step(&mut self, ctx: &Context, studio: &mut Studio, keyboard_nav: &mut bool) {
@@ -304,6 +358,7 @@ impl Script {
             }
             Phase::Prepare => {
                 self.reset(studio);
+                egui::Popup::close_all(ctx);
                 *keyboard_nav = false;
                 ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
                 let shot = &self.shots[self.index];
@@ -320,6 +375,9 @@ impl Script {
                 if self.shots[self.index].name == "keyboard-focus" {
                     *keyboard_nav = true;
                     ctx.memory_mut(|m| m.request_focus(light::hue_id()));
+                }
+                if self.shots[self.index].name == NETWORK_LIST {
+                    egui::Popup::open_id(ctx, controls::choice_list(setup::network_id()));
                 }
                 let [w, h] = self.shots[self.index].size;
                 let rect = ctx.content_rect();
